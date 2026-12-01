@@ -31,6 +31,9 @@ from python import array_record_module
 
 
 FLAGS = flags.FLAGS
+_TRUE_BY_DEFAULT = flags.DEFINE_bool(
+    "array_record_test_true_by_default", True, "A flag for tests."
+)
 
 
 @dataclasses.dataclass
@@ -290,6 +293,248 @@ class ArrayRecordDataSourcesTest(absltest.TestCase):
       finally:
         release_shard_0.set()
       self.assertEqual(read_shard_0.result(timeout=10), b"0")
+
+  def _patch_gcs_reader(
+      self,
+      failing_shard: str | None = None,
+      local_dir: pathlib.Path | None = None,
+  ):
+    """Serves gs://test-bucket/<name> from <local_dir>/<name> and logs opens.
+
+    Args:
+      failing_shard: A gs:// path whose open raises RuntimeError.
+      local_dir: The directory with the files. Defaults to testdata.
+
+    Returns:
+      The patcher and a list of (path, options, reader) for each open.
+    """
+    real_reader = array_record_module.ArrayRecordReader
+    local_dir = local_dir or self.testdata_dir
+    opened = []
+
+    def open_reader(path, options="", **kwargs):
+      path = os.fspath(path)
+      if path == failing_shard:
+        raise RuntimeError(f"cannot open {path}")
+      local_path = local_dir / path.removeprefix("gs://test-bucket/")
+      reader = mock.MagicMock(
+          wraps=real_reader(os.fspath(local_path), options=options, **kwargs)
+      )
+      opened.append((path, options, reader))
+      return reader
+
+    patcher = mock.patch.object(
+        array_record_module, "ArrayRecordReader", side_effect=open_reader
+    )
+    return patcher, opened
+
+  @flagsaver.flagsaver(grain_reuse_gcs_readers=True)
+  def test_gcs_shards_are_opened_once(self):
+    shards = [
+        "gs://test-bucket/digits.array_record-00000-of-00002",
+        "gs://test-bucket/digits.array_record-00001-of-00002",
+    ]
+    patcher, opened = self._patch_gcs_reader()
+    with patcher:
+      with array_record_data_source.ArrayRecordDataSource(
+          shards, reader_options={"index_storage_option": "in_memory"}
+      ) as ar:
+        self.assertEqual(ar[0], b"0")
+        self.assertEqual(ar.__getitems__([1, 6, 9]), [b"1", b"6", b"9"])
+      self.assertCountEqual([path for path, _, _ in opened], shards)
+      for _, options, reader in opened:
+        self.assertEqual(
+            options, "readahead_buffer_size:0,index_storage_option:in_memory"
+        )
+        reader.close.assert_called_once()
+
+  def test_gcs_shards_are_reopened_by_default(self):
+    shards = [
+        "gs://test-bucket/digits.array_record-00000-of-00002",
+        "gs://test-bucket/digits.array_record-00001-of-00002",
+    ]
+    patcher, opened = self._patch_gcs_reader()
+    with patcher:
+      with array_record_data_source.ArrayRecordDataSource(shards) as ar:
+        self.assertEqual(ar._readers, [None, None])
+        self.assertEqual(ar[7], b"7")
+    # Counting opens both shards, then the read opens shard 1 again.
+    self.assertCountEqual([path for path, _, _ in opened], shards + shards[1:])
+    for _, _, reader in opened:
+      reader.close.assert_called_once()
+
+  def test_missing_gcs_shard_raises_on_first_read(self):
+    # FileInstructions aren't opened in __init__, so the first read opens the
+    # file.
+    patcher, opened = self._patch_gcs_reader()
+    with patcher:
+      ar = array_record_data_source.ArrayRecordDataSource([
+          DummyFileInstruction(
+              filename="gs://test-bucket/missing.array_record",
+              skip=0,
+              take=1,
+              examples_in_shard=1,
+          )
+      ])
+      self.assertEmpty(opened)
+      with self.assertRaises(RuntimeError):
+        ar[0]  # pylint: disable=pointless-statement
+    self.assertLen(opened, 1)
+    opened[0][2].close.assert_called_once()
+    self.assertEqual(ar._readers, [None])
+
+  @flagsaver.flagsaver(grain_reuse_gcs_readers=True)
+  def test_pickling_drops_kept_gcs_readers(self):
+    shards = [
+        "gs://test-bucket/digits.array_record-00000-of-00002",
+        "gs://test-bucket/digits.array_record-00001-of-00002",
+    ]
+    patcher, opened = self._patch_gcs_reader()
+    with patcher:
+      with array_record_data_source.ArrayRecordDataSource(shards) as ar:
+        # The test pickles its own object.
+        # pylint: disable-next=g-unsafe-pickle-load
+        restored = pickle.loads(pickle.dumps(ar))
+        self.assertEqual(restored._readers, [None, None])
+        self.assertEqual(restored[7], b"7")
+        self.assertEqual(ar[7], b"7")
+      restored.__exit__(None, None, None)
+    # The copy opens shard 1 again. The original reuses its kept readers.
+    self.assertCountEqual([path for path, _, _ in opened], shards + shards[1:])
+    for _, _, reader in opened:
+      reader.close.assert_called_once()
+
+  @flagsaver.flagsaver(
+      grain_reuse_gcs_readers=True, grain_num_threads_computing_num_records=1
+  )
+  def test_gcs_readers_are_closed_when_init_fails(self):
+    shards = [
+        "gs://test-bucket/digits.array_record-00000-of-00002",
+        "gs://test-bucket/digits.array_record-00001-of-00002",
+    ]
+    with self.subTest("open fails"):
+      patcher, opened = self._patch_gcs_reader(failing_shard=shards[1])
+      with patcher, self.assertRaisesRegex(RuntimeError, "cannot open"):
+        array_record_data_source.ArrayRecordDataSource(shards)
+      self.assertLen(opened, 1)
+      opened[0][2].close.assert_called_once()
+    with self.subTest("group size check fails"):
+      patcher, opened = self._patch_gcs_reader()
+      with patcher, mock.patch.object(
+          array_record_data_source,
+          "_check_group_size",
+          autospec=True,
+          side_effect=ValueError("bad group size"),
+      ), self.assertRaisesRegex(ValueError, "bad group size"):
+        array_record_data_source.ArrayRecordDataSource(shards[:1])
+      self.assertLen(opened, 1)
+      opened[0][2].close.assert_called_once()
+
+  def test_get_read_instructions_without_readers_closes_gcs_readers(self):
+    shard = "gs://test-bucket/digits.array_record-00000-of-00002"
+    patcher, opened = self._patch_gcs_reader()
+    with patcher:
+      instructions = array_record_data_source._get_read_instructions([shard])
+    self.assertEqual(instructions[0].num_records, 5)
+    opened[0][2].close.assert_called_once()
+
+  @flagsaver.flagsaver(grain_reuse_gcs_readers=True)
+  def test_local_shards_open_on_first_read(self):
+    with array_record_data_source.ArrayRecordDataSource([
+        self.testdata_dir / "digits.array_record-00000-of-00002",
+        self.testdata_dir / "digits.array_record-00001-of-00002",
+    ]) as ar:
+      self.assertEqual(ar._readers, [None, None])
+      self.assertEqual(ar[0], b"0")
+      self.assertIsNotNone(ar._readers[0])
+      self.assertIsNone(ar._readers[1])
+
+  @flagsaver.flagsaver(grain_num_threads_computing_num_records=1)
+  def test_missing_gcs_shard_raises(self):
+    shards = [
+        "gs://test-bucket/digits.array_record-00000-of-00002",
+        "gs://test-bucket/missing.array_record",
+    ]
+    for reuse in (False, True):
+      with self.subTest(reuse=reuse), flagsaver.flagsaver(
+          grain_reuse_gcs_readers=reuse
+      ):
+        patcher, opened = self._patch_gcs_reader()
+        # The real reader doesn't raise on a missing file. It returns a reader
+        # that isn't ok().
+        with patcher, self.assertRaises(RuntimeError):
+          array_record_data_source.ArrayRecordDataSource(shards)
+        self.assertLen(opened, 2)
+        for _, _, reader in opened:
+          reader.close.assert_called_once()
+
+  @flagsaver.flagsaver(grain_reuse_gcs_readers=True)
+  def test_kept_gcs_reader_checks_group_size(self):
+    filename = os.path.join(FLAGS.test_tmpdir, "large_groups.array_record")
+    writer = array_record_module.ArrayRecordWriter(filename, "group_size:65536")
+    writer.write(b"foobar")
+    writer.close()
+    patcher, opened = self._patch_gcs_reader(
+        local_dir=pathlib.Path(FLAGS.test_tmpdir)
+    )
+    with patcher, self.assertLogs(level="ERROR") as logs:
+      with array_record_data_source.ArrayRecordDataSource(
+          ["gs://test-bucket/large_groups.array_record"]
+      ) as ar:
+        self.assertEqual(ar[0], b"foobar")
+    self.assertRegex(logs.output[0], "created with group size 65536")
+    self.assertLen(opened, 1)
+
+  @flagsaver.flagsaver(
+      grain_reuse_gcs_readers=True, grain_num_threads_computing_num_records=1
+  )
+  def test_init_error_wins_over_close_error(self):
+    shards = [
+        "gs://test-bucket/digits.array_record-00000-of-00002",
+        "gs://test-bucket/digits.array_record-00001-of-00002",
+    ]
+    patcher, opened = self._patch_gcs_reader(failing_shard=shards[1])
+    with patcher, mock.patch.object(
+        array_record_data_source,
+        "_check_group_size",
+        autospec=True,
+        side_effect=lambda path, reader: setattr(
+            reader.close, "side_effect", RuntimeError("close failed")
+        ),
+    ), self.assertRaisesRegex(RuntimeError, "cannot open"):
+      array_record_data_source.ArrayRecordDataSource(shards)
+    opened[0][2].close.assert_called_once()
+
+  def test_exit_closes_every_reader_when_one_close_fails(self):
+    ar = array_record_data_source.ArrayRecordDataSource([
+        self.testdata_dir / "digits.array_record-00000-of-00002",
+        self.testdata_dir / "digits.array_record-00001-of-00002",
+    ])
+    failing, healthy = mock.Mock(), mock.Mock()
+    failing.close.side_effect = RuntimeError("close failed")
+    readers = [failing, healthy]
+    ar._readers = readers
+    with self.assertRaisesRegex(RuntimeError, "close failed"):
+      ar.__exit__(None, None, None)
+    healthy.close.assert_called_once()
+    # Cleared in place, so other references to the list don't keep readers.
+    self.assertIs(ar._readers, readers)
+    self.assertEqual(readers, [None, None])
+
+  def test_get_flag_value_without_parsed_flags(self):
+    get_flag_value = array_record_data_source._get_flag_value
+    reuse = array_record_data_source._GRAIN_REUSE_GCS_READERS
+    with mock.patch.object(
+        type(reuse),
+        "value",
+        new_callable=mock.PropertyMock,
+        side_effect=flags.UnparsedFlagAccessError("flags not parsed"),
+    ):
+      self.assertFalse(get_flag_value(reuse))  # The default.
+      with flagsaver.flagsaver(grain_reuse_gcs_readers=True):
+        self.assertTrue(get_flag_value(reuse))
+      with flagsaver.flagsaver(array_record_test_true_by_default=False):
+        self.assertFalse(get_flag_value(_TRUE_BY_DEFAULT))
 
 
 class RunInParallelTest(parameterized.TestCase):
