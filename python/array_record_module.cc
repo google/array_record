@@ -32,7 +32,7 @@ limitations under the License.
 #include "cpp/array_record_reader.h"
 #include "cpp/array_record_writer.h"
 #include "cpp/thread_pool.h"
-#include "google/cloud/credentials.h"
+#include "python/gcs_client.h"
 #include "google/cloud/options.h"
 #include "google/cloud/storage/client.h"
 #include "google/cloud/storage/download_options.h"
@@ -51,30 +51,6 @@ limitations under the License.
 namespace py = pybind11;
 
 namespace {
-
-// Returns a new HTTP client for one reader.
-//
-// Readers don't share an HTTP client: concurrent use of one client's curl
-// handle pool hits a libcurl data race (Curl_peer_unlink).
-//
-// When a storage emulator is configured, google-cloud-cpp 3.x still uses
-// Application Default Credentials, even though `Client()` documents otherwise.
-// Outside of GCE they look up the metadata server and the request is retried
-// until the retry policy expires, so the reader appears to hang. Use insecure
-// credentials, as emulators expect.
-//
-// TODO(zhixiangli): Use `google::cloud::storage::Client()` again once
-// https://github.com/googleapis/google-cloud-cpp/issues/16678 is fixed in the
-// google-cloud-cpp release used by the OSS build.
-google::cloud::storage::Client MakeGcsClient() {
-  google::cloud::Options options;
-  if (std::getenv("CLOUD_STORAGE_EMULATOR_ENDPOINT") != nullptr ||
-      std::getenv("CLOUD_STORAGE_TESTBENCH_ENDPOINT") != nullptr) {
-    options.set<google::cloud::UnifiedCredentialsOption>(
-        google::cloud::MakeInsecureCredentials());
-  }
-  return google::cloud::storage::Client(std::move(options));
-}
 
 // Returns true if `ARRAY_RECORD_GCS_TRANSPORT` selects gRPC. The value is
 // case-insensitive. Unset, empty or `http` selects HTTP. Throws
@@ -281,7 +257,7 @@ PYBIND11_MODULE(array_record_module, m) {
                        ? std::nullopt
                        : std::optional<pid_t>(grpc_client->pid),
                    riegeli::Maker<riegeli::GcsReader>(
-                       grpc_client == nullptr ? MakeGcsClient()
+                       grpc_client == nullptr ? array_record::MakeGcsClient()
                                               : grpc_client->client,
                        riegeli::GcsObject(path), std::move(gcs_reader_options),
                        google::cloud::storage::ReadLast(
