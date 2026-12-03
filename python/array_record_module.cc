@@ -126,18 +126,14 @@ PYBIND11_MODULE(array_record_module, m) {
              // Release the GIL because IO is time consuming.
              py::gil_scoped_release scoped_release;
              if (absl::StartsWith(path, "gs://")) {
-               const auto footer_prefetch_bytes =
-                   status_or_option->footer_prefetch_bytes();
-               // The first request also gets the object size. Without a range
-               // it would download the whole object, so with
-               // footer_prefetch_bytes 0 it reads only the last byte.
+               // The first request also gets the object size. It reads at
+               // least the postscript, which Initialize() reads from it.
                return new array_record::ArrayRecordReader(
                    riegeli::Maker<riegeli::GcsReader>(
                        MakeGcsClient(), riegeli::GcsObject(path),
                        std::move(gcs_reader_options),
                        google::cloud::storage::ReadLast(
-                           footer_prefetch_bytes > 0 ? footer_prefetch_bytes
-                                                     : 1)),
+                           status_or_option->tail_prefetch_bytes())),
                    status_or_option.value(),
                    array_record::ArrayRecordGlobalPool());
              } else {
@@ -180,7 +176,8 @@ PYBIND11_MODULE(array_record_module, m) {
              real with optional suffix [BkKMGTPE]. Defaults to 1MB when
              `index_storage_option` is `in_memory`, and 0 when `offloaded`.
              Values > 0 are only supported with
-             `index_storage_option:in_memory`.
+             `index_storage_option:in_memory`. The first read still covers
+             the 64KB postscript with smaller values.
 
            The default option is optimized for sequential access. To optimize
            the random access performance, set the options to

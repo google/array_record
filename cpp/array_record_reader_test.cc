@@ -61,6 +61,7 @@ namespace {
 using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::Eq;
+using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 
 enum class CompressionType { kUncompressed, kBrotli, kZstd, kSnappy };
@@ -310,6 +311,8 @@ TEST(ArrayRecordReaderOptionTest, ParserTest) {
               ArrayRecordReaderBase::Options::kDefaultReadaheadBufferSize);
     EXPECT_EQ(option.footer_prefetch_bytes(),
               ArrayRecordReaderBase::Options::kDefaultFooterPrefetchBytes);
+    EXPECT_EQ(option.tail_prefetch_bytes(),
+              ArrayRecordReaderBase::Options::kDefaultFooterPrefetchBytes);
   }
   {
     auto option =
@@ -338,12 +341,22 @@ TEST(ArrayRecordReaderOptionTest, ParserTest) {
         ArrayRecordReaderBase::Options::FromString("footer_prefetch_bytes:512K")
             .value();
     EXPECT_EQ(option.footer_prefetch_bytes(), 512 * 1024);
+    EXPECT_EQ(option.tail_prefetch_bytes(), 512 * 1024);
+  }
+  {
+    // The first read covers at least the postscript.
+    auto option =
+        ArrayRecordReaderBase::Options::FromString("footer_prefetch_bytes:1K")
+            .value();
+    EXPECT_EQ(option.footer_prefetch_bytes(), 1024);
+    EXPECT_EQ(option.tail_prefetch_bytes(), 64 * 1024);
   }
   {
     auto option =
         ArrayRecordReaderBase::Options::FromString("footer_prefetch_bytes:0")
             .value();
     EXPECT_EQ(option.footer_prefetch_bytes(), 0);
+    EXPECT_EQ(option.tail_prefetch_bytes(), 64 * 1024);
   }
   {
     auto option =
@@ -512,6 +525,89 @@ TEST(ArrayRecordReaderTest, OutOfBoundsChunkIdx) {
   EXPECT_EQ(status.code(), absl::StatusCode::kOutOfRange);
 }
 
+// Rewrites the postscript in the last block of `valid_encoded`. Keeps the
+// original footer offset if `new_footer_offset` is not set.
+std::string RewritePostscript(absl::string_view valid_encoded,
+                              std::optional<uint64_t> new_footer_offset) {
+  constexpr uint64_t kBlockSize = 64 * 1024;
+  const uint64_t postscript_offset = valid_encoded.size() - kBlockSize;
+  riegeli::StringReader<> string_reader(valid_encoded);
+  riegeli::DefaultChunkReader<> chunk_reader(&string_reader);
+  riegeli::Chunk chunk;
+  riegeli::ChunkDecoder decoder;
+  RiegeliPostscript postscript;
+  if (!chunk_reader.Seek(postscript_offset) || !chunk_reader.ReadChunk(chunk) ||
+      !decoder.Decode(chunk) || !decoder.ReadRecord(postscript)) {
+    ADD_FAILURE() << "Failed to read the postscript";
+    return "";
+  }
+  if (new_footer_offset.has_value()) {
+    postscript.set_footer_offset(*new_footer_offset);
+  }
+
+  riegeli::SimpleEncoder encoder(
+      riegeli::CompressorOptions().set_uncompressed());
+  encoder.AddRecord(postscript.SerializeAsString());
+  riegeli::Chunk new_chunk;
+  riegeli::ChunkType chunk_type;
+  uint64_t num_records;
+  uint64_t decoded_data_size;
+  riegeli::ChainWriter<> chain_writer(&new_chunk.data);
+  encoder.EncodeAndClose(chain_writer, chunk_type, num_records,
+                         decoded_data_size);
+  chain_writer.Close();
+  new_chunk.header = riegeli::ChunkHeader(new_chunk.data, chunk_type,
+                                          num_records, decoded_data_size);
+
+  std::string rewritten(valid_encoded.substr(0, postscript_offset));
+  riegeli::StringWriter<> string_writer(
+      &rewritten, riegeli::StringWriterBase::Options().set_append(true));
+  riegeli::DefaultChunkWriter<> chunk_writer(&string_writer);
+  EXPECT_TRUE(chunk_writer.WriteChunk(new_chunk));
+  EXPECT_TRUE(chunk_writer.WritePadding(kBlockSize));
+  EXPECT_TRUE(chunk_writer.Close());
+  EXPECT_TRUE(string_writer.Close());
+  EXPECT_EQ(rewritten.size(), valid_encoded.size());
+  return rewritten;
+}
+
+TEST(ArrayRecordReaderTest, FooterOffsetMustPrecedePostscript) {
+  std::string encoded;
+  auto writer_options =
+      ArrayRecordWriterBase::Options().set_group_size(2).set_uncompressed();
+  auto writer = ArrayRecordWriter(
+      riegeli::Maker<riegeli::StringWriter>(&encoded), writer_options, nullptr);
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_TRUE(writer.WriteRecord(absl::StrCat("record_", i)));
+  }
+  ASSERT_TRUE(writer.Close());
+  const uint64_t postscript_offset = encoded.size() - 64 * 1024;
+
+  // Rewriting the postscript without changes keeps the file readable.
+  {
+    std::string rewritten = RewritePostscript(encoded, std::nullopt);
+    auto reader =
+        ArrayRecordReader(riegeli::Maker<riegeli::StringReader>(rewritten),
+                          ArrayRecordReaderBase::Options(), nullptr);
+    ASSERT_TRUE(reader.ok()) << reader.status();
+    EXPECT_EQ(reader.NumRecords(), 5);
+    absl::string_view record;
+    ASSERT_TRUE(reader.ReadRecord(&record));
+    EXPECT_EQ(record, "record_0");
+  }
+
+  for (uint64_t footer_offset : {postscript_offset, postscript_offset + 1,
+                                 static_cast<uint64_t>(encoded.size()) + 1}) {
+    SCOPED_TRACE(absl::StrCat("footer_offset=", footer_offset));
+    std::string corrupted = RewritePostscript(encoded, footer_offset);
+    auto reader =
+        ArrayRecordReader(riegeli::Maker<riegeli::StringReader>(corrupted),
+                          ArrayRecordReaderBase::Options(), nullptr);
+    EXPECT_EQ(reader.status().code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(reader.status().message(), HasSubstr("Invalid postscript"));
+  }
+}
+
 TEST(ArrayRecordReaderTest, ReadRecordsWithUnsortedAndDuplicateIndices) {
   constexpr uint64_t kGroupSize = 3;
   // Chunks hold records 0-2, 3-5, 6-8, 9-11, 12-14 and 15.
@@ -611,14 +707,15 @@ class TailPrefetchTestReader : public riegeli::Reader {
  public:
   TailPrefetchTestReader(absl::string_view data, size_t tail_prefetch_size,
                          int* pull_count, int* new_reader_count,
-                         int* seek_count = nullptr)
+                         int* seek_count = nullptr, int* sync_count = nullptr)
       : data_(data),
         initial_pos_(data.size() > tail_prefetch_size
                          ? data.size() - tail_prefetch_size
                          : 0),
         pull_count_(pull_count),
         new_reader_count_(new_reader_count),
-        seek_count_(seek_count) {
+        seek_count_(seek_count),
+        sync_count_(sync_count) {
     set_limit_pos(initial_pos_);
   }
 
@@ -660,6 +757,17 @@ class TailPrefetchTestReader : public riegeli::Reader {
 
   std::optional<riegeli::Position> SizeImpl() override { return data_.size(); }
 
+  // Drops the buffer, like `riegeli::FileReader` releasing its buffer.
+  bool SyncImpl(riegeli::SyncType sync_type) override {
+    if (sync_count_ != nullptr) {
+      ++(*sync_count_);
+    }
+    const riegeli::Position current_pos = pos();
+    set_buffer();
+    set_limit_pos(current_pos);
+    return true;
+  }
+
   std::unique_ptr<riegeli::Reader> NewReaderImpl(
       riegeli::Position initial_pos) override {
     if (new_reader_count_ != nullptr) {
@@ -676,6 +784,7 @@ class TailPrefetchTestReader : public riegeli::Reader {
   int* pull_count_;
   int* new_reader_count_;
   int* seek_count_;
+  int* sync_count_;
 };
 
 TEST(ArrayRecordReaderTest,
@@ -762,19 +871,63 @@ TEST(ArrayRecordReaderTest,
   // Only prefetch the 64 KiB postscript block so footer_offset <
   // prefetch_offset.
   constexpr size_t kPostscriptOnlyPrefetch = 1 << 16;  // 64 KiB
-  auto reader_options = ArrayRecordReaderBase::Options()
-                            .set_footer_prefetch_bytes(kPostscriptOnlyPrefetch);
-  auto reader = ArrayRecordReader(
-      riegeli::Maker<TailPrefetchTestReader>(encoded, kPostscriptOnlyPrefetch,
-                                             &pull_count, &new_reader_count),
-      reader_options, nullptr);
-  ASSERT_TRUE(reader.status().ok()) << reader.status().message();
-  // Postscript is read from prefetched_reader (1 Pull on main reader), while
-  // footer falls back to NewReader(footer_offset) (1 NewReader call).
-  EXPECT_EQ(pull_count, 1);
-  EXPECT_EQ(new_reader_count, 1);
-  EXPECT_EQ(reader.NumRecords(), test_str.size());
-  ASSERT_TRUE(reader.Close());
+  // A smaller footer prefetch still reads the whole postscript first.
+  for (const uint64_t footer_prefetch_bytes :
+       {uint64_t{1} << 10, uint64_t{kPostscriptOnlyPrefetch}}) {
+    SCOPED_TRACE(absl::StrCat("footer_prefetch_bytes=", footer_prefetch_bytes));
+    pull_count = 0;
+    new_reader_count = 0;
+    auto reader_options =
+        ArrayRecordReaderBase::Options().set_footer_prefetch_bytes(
+            footer_prefetch_bytes);
+    auto reader = ArrayRecordReader(
+        riegeli::Maker<TailPrefetchTestReader>(encoded, kPostscriptOnlyPrefetch,
+                                               &pull_count, &new_reader_count),
+        reader_options, nullptr);
+    ASSERT_TRUE(reader.status().ok()) << reader.status().message();
+    // Postscript is read from prefetched_reader (1 Pull on main reader), while
+    // footer falls back to NewReader(footer_offset) (1 NewReader call).
+    EXPECT_EQ(pull_count, 1);
+    EXPECT_EQ(new_reader_count, 1);
+    EXPECT_EQ(reader.NumRecords(), test_str.size());
+    ASSERT_TRUE(reader.Close());
+  }
+}
+
+TEST(ArrayRecordReaderTest, InitializeReleasesTheMainReaderBuffer) {
+  std::string encoded;
+  auto writer_options =
+      ArrayRecordWriterBase::Options().set_group_size(2).set_uncompressed();
+  auto writer = ArrayRecordWriter(
+      riegeli::Maker<riegeli::StringWriter>(&encoded), writer_options, nullptr);
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_TRUE(writer.WriteRecord(absl::StrCat("record_", i)));
+  }
+  ASSERT_TRUE(writer.Close());
+
+  for (const IndexStorageOption index_storage_option :
+       {IndexStorageOption::kInMemory, IndexStorageOption::kOffloaded}) {
+    SCOPED_TRACE(absl::StrCat("index_storage_option=",
+                              static_cast<int>(index_storage_option)));
+    const auto reader_options =
+        ArrayRecordReaderBase::Options().set_index_storage_option(
+            index_storage_option);
+    int pull_count = 0;
+    int new_reader_count = 0;
+    int sync_count = 0;
+    auto reader = ArrayRecordReader(
+        riegeli::Maker<TailPrefetchTestReader>(
+            encoded, reader_options.tail_prefetch_bytes(), &pull_count,
+            &new_reader_count, /*seek_count=*/nullptr, &sync_count),
+        reader_options, nullptr);
+    ASSERT_TRUE(reader.status().ok()) << reader.status();
+    // The prefetched bytes are copied, so the main reader drops its buffer.
+    EXPECT_EQ(sync_count, 1);
+    absl::string_view record;
+    ASSERT_TRUE(reader.ReadRecord(&record)) << reader.status();
+    EXPECT_EQ(record, "record_0");
+    ASSERT_TRUE(reader.Close());
+  }
 }
 
 TEST(ArrayRecordReaderTest, OffloadedIndexWithPositiveFooterPrefetchFails) {
@@ -1023,10 +1176,6 @@ class ChunkLengthDeclarationTest : public testing::Test {
         pool);
   }
 
-  Hint Postscript() const {
-    return Hint(encoded_.size() - kBlockSize, kBlockSize);
-  }
-
   // The range between the footer and the postscript.
   Hint FooterBlocks() const {
     return Hint(footer_offset_, encoded_.size() - kBlockSize - footer_offset_);
@@ -1045,9 +1194,8 @@ TEST_F(ChunkLengthDeclarationTest, InitializeWithoutFooterPrefetch) {
   auto reader = OpenReader(ReaderOptions().set_footer_prefetch_bytes(0),
                            /*pool=*/nullptr);
   ASSERT_TRUE(reader.ok()) << reader.status();
-  // Declaring the postscript, which ends the file, bounds nothing but costs
-  // nothing either.
-  EXPECT_THAT(log_.Take(), testing::ElementsAre(Postscript(), FooterBlocks()));
+  // The postscript comes from the first read, and the footer from one more.
+  EXPECT_THAT(log_.Take(), testing::ElementsAre(FooterBlocks()));
   EXPECT_TRUE(reader.Close()) << reader.status();
 }
 
@@ -1145,11 +1293,11 @@ TEST_F(ChunkLengthDeclarationTest, OffloadedIndexDeclaresFooterChunk) {
                      .set_footer_prefetch_bytes(0),
                  /*pool=*/nullptr);
   ASSERT_TRUE(reader.ok()) << reader.status();
+  // The postscript comes from the first read.
   const std::vector<Hint> initialize_hints = log_.Take();
-  ASSERT_GE(initialize_hints.size(), 2u);
-  EXPECT_EQ(initialize_hints[0], Postscript());
-  EXPECT_EQ(initialize_hints[1], FooterBlocks());
-  for (size_t i = 2; i < initialize_hints.size(); ++i) {
+  ASSERT_GE(initialize_hints.size(), 1u);
+  EXPECT_EQ(initialize_hints[0], FooterBlocks());
+  for (size_t i = 1; i < initialize_hints.size(); ++i) {
     EXPECT_EQ(initialize_hints[i], footer_chunk_) << "at hint " << i;
   }
 

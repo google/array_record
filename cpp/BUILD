@@ -180,6 +180,7 @@ cc_library(
         "@riegeli//riegeli/base:object",
         "@riegeli//riegeli/base:options_parser",
         "@riegeli//riegeli/base:status",
+        "@riegeli//riegeli/base:types",
         "@riegeli//riegeli/bytes:reader",
         "@riegeli//riegeli/chunk_encoding:chunk",
         "@riegeli//riegeli/chunk_encoding:chunk_decoder",

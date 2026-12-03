@@ -32,6 +32,7 @@ limitations under the License.
 #ifndef ARRAY_RECORD_CPP_ARRAY_RECORD_READER_H_
 #define ARRAY_RECORD_CPP_ARRAY_RECORD_READER_H_
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -46,8 +47,8 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "cpp/common.h"
-#include "cpp/tri_state_ptr.h"
 #include "cpp/thread_pool.h"
+#include "cpp/tri_state_ptr.h"
 #include "google/protobuf/message_lite.h"
 #include "riegeli/base/initializer.h"
 #include "riegeli/base/object.h"
@@ -94,6 +95,7 @@ class ArrayRecordReaderBase : public riegeli::Object {
     //     real with optional suffix [BKMG]. Defaults to 1MB when
     //     `index_storage_option` is `in_memory`, and 0 when `offloaded`.
     //     Values > 0 are only supported with `index_storage_option:in_memory`.
+    //     The first read still covers the 64KB postscript with smaller values.
     // ```
     static absl::StatusOr<Options> FromString(absl::string_view text);
 
@@ -138,6 +140,15 @@ class ArrayRecordReaderBase : public riegeli::Object {
           index_storage_option_ == IndexStorageOption::kOffloaded
               ? 0
               : kDefaultFooterPrefetchBytes);
+    }
+
+    // The size of the postscript block at the end of the file.
+    static constexpr uint64_t kPostscriptBytes = uint64_t{1} << 16;
+    // Returns how many bytes at the end of the file the first read covers:
+    // `footer_prefetch_bytes()`, but at least the postscript, which is always
+    // read.
+    uint64_t tail_prefetch_bytes() const {
+      return std::max(footer_prefetch_bytes(), kPostscriptBytes);
     }
 
    private:

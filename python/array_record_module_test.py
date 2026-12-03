@@ -368,7 +368,12 @@ class ArrayRecordModuleTest(absltest.TestCase):
           ranges = [r["range"] for r in mock_gcs.requests]
           # A request without a Range header downloads the whole object.
           self.assertNotIn(None, ranges, msg=f"ranges={ranges}")
-          self.assertEqual(ranges[0], "bytes=-1")
+          # The first request reads the postscript, so there's no separate
+          # request for it.
+          self.assertEqual(ranges[0], "bytes=-65536")
+          self.assertNotIn(
+              f"bytes={len(payload) - 65536}-", ranges, msg=f"ranges={ranges}"
+          )
     finally:
       if old_endpoint is None:
         os.environ.pop("CLOUD_STORAGE_EMULATOR_ENDPOINT", None)

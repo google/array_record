@@ -44,6 +44,7 @@ limitations under the License.
 #include "riegeli/base/object.h"
 #include "riegeli/base/options_parser.h"
 #include "riegeli/base/status.h"
+#include "riegeli/base/types.h"
 #include "riegeli/bytes/reader.h"
 #include "riegeli/chunk_encoding/chunk.h"
 #include "riegeli/chunk_encoding/chunk_decoder.h"
@@ -51,8 +52,9 @@ limitations under the License.
 
 namespace array_record {
 
-// 64KB
-constexpr size_t kRiegeliBlockSize = (1 << 16);
+// The 64KB block holding the postscript at the end of the file.
+constexpr size_t kRiegeliBlockSize =
+    ArrayRecordReaderBase::Options::kPostscriptBytes;
 
 // This number should rarely change unless there's a new great layout design
 // that wasn't backward compatible and justifies its performance and reliability
@@ -372,25 +374,30 @@ void ArrayRecordReaderBase::Initialize() {
           InvalidArgumentError("ArrayRecord file should be at least 64KB big"));
       return;
     }
+    // The postscript is always read, so the first read covers at least the
+    // postscript even without a footer prefetch.
     const uint64_t prefetch_length =
-        std::min<uint64_t>(size, state_->options.footer_prefetch_bytes());
+        std::min<uint64_t>(size, state_->options.tail_prefetch_bytes());
     const uint64_t prefetch_offset = size - prefetch_length;
-    MaskedReader prefetched_reader(riegeli::kClosed);
-    if (prefetch_length > 0) {
-      if (!reader->Seek(prefetch_offset)) {
-        Fail(Annotate(reader->status(),
-                      "Failed to seek to footer prefetch offset"));
-        return;
-      }
-      prefetched_reader = MaskedReader(reader, prefetch_length);
+    if (!reader->Seek(prefetch_offset)) {
+      Fail(Annotate(reader->status(),
+                    "Failed to seek to footer prefetch offset"));
+      return;
+    }
+    MaskedReader prefetched_reader(reader, prefetch_length);
+    // `prefetched_reader` holds a copy of the prefetched bytes. Release the
+    // main reader's buffer, which some readers (e.g. `riegeli::FileReader`)
+    // keep until `Close()`.
+    if (prefetched_reader.ok() &&
+        !reader->Sync(riegeli::SyncType::kFromObject)) {
+      Fail(Annotate(reader->status(),
+                    "Failed to release the footer prefetch buffer"));
+      return;
     }
     const uint64_t postscript_offset = size - kRiegeliBlockSize;
     RiegeliPostscript postscript;
     auto postscript_decoder =
-        ReadChunk((prefetch_length > 0 && postscript_offset >= prefetch_offset)
-                      ? prefetched_reader
-                      : *reader,
-                  postscript_offset, kRiegeliBlockSize);
+        ReadChunk(prefetched_reader, postscript_offset, kRiegeliBlockSize);
     if (!postscript_decoder.ReadRecord(postscript)) {
       Fail(Annotate(postscript_decoder.status(),
                     "Failed to read RiegeliPostscript"));
@@ -407,13 +414,16 @@ void ArrayRecordReaderBase::Initialize() {
       return;
     }
     auto footer_offset = postscript.footer_offset();
+    if (footer_offset >= postscript_offset) {
+      Fail(InvalidArgumentError("Invalid postscript %s",
+                                postscript.DebugString()));
+      return;
+    }
     state_->footer_offset = footer_offset;
-    footer_decoder =
-        ReadChunk((prefetch_length > 0 && footer_offset >= prefetch_offset)
-                      ? prefetched_reader
-                      : *reader,
-                  footer_offset, size - kRiegeliBlockSize - footer_offset,
-                  &footer_chunk_length);
+    footer_decoder = ReadChunk(
+        footer_offset >= prefetch_offset ? prefetched_reader : *reader,
+        footer_offset, size - kRiegeliBlockSize - footer_offset,
+        &footer_chunk_length);
 
     if (!footer_decoder.ReadRecord(footer_metadata)) {
       Fail(Annotate(footer_decoder.status(),
