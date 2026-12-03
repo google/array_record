@@ -396,8 +396,11 @@ TEST(ArrayRecordReaderOptionTest, ParserTest) {
   }
 }
 
-std::string CorruptFooterGroupSize(absl::string_view valid_encoded,
-                                   int new_group_size) {
+// Rewrites the footer with the given group size in each chunk offset record
+// and the given number of chunks in the metadata.
+std::string CorruptFooter(
+    absl::string_view valid_encoded, std::optional<int> new_group_size,
+    std::optional<uint64_t> new_num_chunks = std::nullopt) {
   std::string corrupted_encoded;
   riegeli::StringReader<> string_reader(valid_encoded);
   riegeli::StringWriter<> string_writer(&corrupted_encoded);
@@ -430,14 +433,21 @@ std::string CorruptFooterGroupSize(absl::string_view valid_encoded,
         metadata.has_array_record_metadata()) {
       riegeli::SimpleEncoder footer_encoder(
           riegeli::CompressorOptions().set_uncompressed());
-      footer_encoder.AddRecord(first_record);
+      if (new_num_chunks.has_value()) {
+        metadata.mutable_array_record_metadata()->set_num_chunks(
+            *new_num_chunks);
+        footer_encoder.AddRecord(metadata.SerializeAsString());
+      } else {
+        footer_encoder.AddRecord(first_record);
+      }
 
       absl::string_view footer_record;
       while (decoder.ReadRecord(footer_record)) {
         ArrayRecordFooter footer;
-        if (footer.ParsePartialFromString(footer_record) &&
+        if (new_group_size.has_value() &&
+            footer.ParsePartialFromString(footer_record) &&
             footer.has_chunk_offset()) {
-          footer.set_num_records(new_group_size);
+          footer.set_num_records(*new_group_size);
           footer_encoder.AddRecord(footer.SerializeAsString());
         } else {
           footer_encoder.AddRecord(footer_record);
@@ -479,7 +489,7 @@ TEST(ArrayRecordReaderTest, GroupSizeZero) {
   }
   ASSERT_TRUE(writer.Close());
 
-  std::string corrupted = CorruptFooterGroupSize(encoded, 0);
+  std::string corrupted = CorruptFooter(encoded, 0);
 
   auto reader_opt = ArrayRecordReaderBase::Options();
   auto reader = ArrayRecordReader(
@@ -508,7 +518,7 @@ TEST(ArrayRecordReaderTest, OutOfBoundsChunkIdx) {
   // If we read index 4: chunk_idx = 4.
   // But the file has only num_chunks = 1 chunk.
   // 4 >= 1, triggering OutOfRangeError!
-  std::string corrupted = CorruptFooterGroupSize(encoded, 1);
+  std::string corrupted = CorruptFooter(encoded, 1);
 
   auto reader_opt = ArrayRecordReaderBase::Options();
   auto reader = ArrayRecordReader(
@@ -605,6 +615,80 @@ TEST(ArrayRecordReaderTest, FooterOffsetMustPrecedePostscript) {
                           ArrayRecordReaderBase::Options(), nullptr);
     EXPECT_EQ(reader.status().code(), absl::StatusCode::kInvalidArgument);
     EXPECT_THAT(reader.status().message(), HasSubstr("Invalid postscript"));
+  }
+}
+
+TEST(ArrayRecordReaderTest, RecordsPastTheLastChunkAreOutOfRange) {
+  std::string encoded;
+  auto writer_options =
+      ArrayRecordWriterBase::Options().set_group_size(10).set_uncompressed();
+  auto writer = ArrayRecordWriter(
+      riegeli::Maker<riegeli::StringWriter>(&encoded), writer_options, nullptr);
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_TRUE(writer.WriteRecord("test"));
+  }
+  ASSERT_TRUE(writer.Close());
+  // 5 records in 1 chunk, but with a group size of 1 records 1 to 4 are past
+  // the last chunk.
+  std::string corrupted = CorruptFooter(encoded, 1);
+
+  for (const IndexStorageOption index_storage_option :
+       {IndexStorageOption::kInMemory, IndexStorageOption::kOffloaded}) {
+    for (ARThreadPool* pool :
+         {static_cast<ARThreadPool*>(nullptr), ArrayRecordGlobalPool()}) {
+      // Record 1 is in the chunk after the last one, and record 4 further on.
+      for (const uint64_t record_idx : {uint64_t{1}, uint64_t{4}}) {
+        SCOPED_TRACE(absl::StrCat(
+            "index_storage_option: ", static_cast<int>(index_storage_option),
+            ", pool: ", pool != nullptr, ", record_idx: ", record_idx));
+        auto reader = ArrayRecordReader(
+            riegeli::Maker<riegeli::StringReader>(corrupted),
+            ArrayRecordReaderBase::Options().set_index_storage_option(
+                index_storage_option),
+            pool);
+        ASSERT_TRUE(reader.status().ok()) << reader.status().message();
+        EXPECT_EQ(
+            reader
+                .ParallelReadRecordsInRange(0, 5,
+                                            [](uint64_t, absl::string_view) {
+                                              return absl::OkStatus();
+                                            })
+                .code(),
+            absl::StatusCode::kOutOfRange);
+        ASSERT_TRUE(reader.SeekRecord(record_idx));
+        absl::string_view record;
+        EXPECT_FALSE(reader.ReadRecord(&record));
+        EXPECT_EQ(reader.status().code(), absl::StatusCode::kOutOfRange);
+      }
+    }
+  }
+}
+
+TEST(ArrayRecordReaderTest, MissingChunkOffsetsFailInitialize) {
+  std::string encoded;
+  auto writer_options =
+      ArrayRecordWriterBase::Options().set_group_size(2).set_uncompressed();
+  auto writer = ArrayRecordWriter(
+      riegeli::Maker<riegeli::StringWriter>(&encoded), writer_options, nullptr);
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_TRUE(writer.WriteRecord("test"));
+  }
+  ASSERT_TRUE(writer.Close());
+  // The footer has offsets of 3 chunks, but the metadata says 4.
+  std::string corrupted =
+      CorruptFooter(encoded, std::nullopt, /*new_num_chunks=*/4);
+
+  for (const IndexStorageOption index_storage_option :
+       {IndexStorageOption::kInMemory, IndexStorageOption::kOffloaded}) {
+    SCOPED_TRACE(absl::StrCat("index_storage_option: ",
+                              static_cast<int>(index_storage_option)));
+    auto reader = ArrayRecordReader(
+        riegeli::Maker<riegeli::StringReader>(corrupted),
+        ArrayRecordReaderBase::Options().set_index_storage_option(
+            index_storage_option),
+        nullptr);
+    EXPECT_EQ(reader.status().code(), absl::StatusCode::kInvalidArgument)
+        << reader.status().message();
   }
 }
 

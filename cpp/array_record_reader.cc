@@ -467,6 +467,14 @@ void ArrayRecordReaderBase::Initialize() {
     }
 
     auto num_chunks = footer_metadata.array_record_metadata().num_chunks();
+    // The first record of the footer is the metadata, and each following one
+    // holds the offset of a chunk.
+    if (footer_decoder.num_records() - 1 < num_chunks) {
+      Fail(InvalidArgumentError(
+          "The footer has %d chunk offsets, but the metadata says %d chunks",
+          footer_decoder.num_records() - 1, num_chunks));
+      return;
+    }
     switch (state_->options.index_storage_option()) {
       case Options::IndexStorageOption::kInMemory: {
         auto status_or_offsets =
@@ -601,6 +609,11 @@ absl::Status ArrayRecordReaderBase::ParallelReadRecordsInRange(
   uint64_t chunk_idx_begin = begin / state_->record_group_size;
   uint64_t chunk_idx_end =
       CeilOfRatio<uint64_t>(end, state_->record_group_size);
+  // A corrupted footer can declare more records than its chunks hold.
+  if (chunk_idx_end > state_->chunk_offsets->size()) {
+    return OutOfRangeError("chunk_idx %d out of bound %d", chunk_idx_end - 1,
+                           state_->chunk_offsets->size());
+  }
   uint64_t num_chunks = chunk_idx_end - chunk_idx_begin;
   uint64_t num_chunk_groups =
       CeilOfRatio<uint64_t>(num_chunks, state_->chunk_group_size);
@@ -877,6 +890,12 @@ bool ArrayRecordReaderBase::ReadRecord(absl::string_view* record) {
     return false;
   }
   uint64_t chunk_idx = state_->record_idx / state_->record_group_size;
+  // A corrupted footer can declare more records than its chunks hold.
+  if (chunk_idx >= state_->chunk_offsets->size()) {
+    Fail(OutOfRangeError("chunk_idx %d out of bound %d", chunk_idx,
+                         state_->chunk_offsets->size()));
+    return false;
+  }
   uint64_t buffer_idx = chunk_idx / state_->chunk_group_size;
   uint64_t local_chunk_idx = chunk_idx - buffer_idx * state_->chunk_group_size;
   uint64_t local_record_idx =
