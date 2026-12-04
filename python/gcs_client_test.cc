@@ -501,11 +501,17 @@ TEST(MakeGcsClientTest, UsesDefaultCredentialsWithoutEmulator) {
 
   google::cloud::Options options =
       ClientImplDetails::GetConnection(client)->options();
-  ASSERT_TRUE(options.has<google::cloud::UnifiedCredentialsOption>());
-  auto headers = google::cloud::rest_internal::MapCredentials(
-                     *options.get<google::cloud::UnifiedCredentialsOption>())
-                     ->AuthenticationHeaders(Now(), "");
-  EXPECT_FALSE(headers.ok());
+  // Newer google-cloud-cpp builds omit `UnifiedCredentialsOption` from
+  // `storage::internal::DefaultOptions()` because the transports authorize
+  // requests via `SharedCredentialsRestClient`. Older builds still populate
+  // Application Default Credentials, which fail to load here rather than
+  // providing insecure emulator credentials.
+  const std::shared_ptr<google::cloud::Credentials>& credentials =
+      options.get<google::cloud::UnifiedCredentialsOption>();
+  EXPECT_FALSE(credentials != nullptr &&
+               google::cloud::rest_internal::MapCredentials(*credentials)
+                   ->AuthenticationHeaders(Now(), "")
+                   .ok());
 }
 
 class MakeGcsClientEmulatorTest : public testing::TestWithParam<const char*> {};

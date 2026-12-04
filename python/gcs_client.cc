@@ -155,9 +155,10 @@ google::cloud::storage::Client MakeGcsClient(
     std::shared_ptr<Credentials> credentials, google::cloud::Options options) {
   namespace storage = ::google::cloud::storage;
   namespace storage_internal = ::google::cloud::storage_internal;
-  // The defaults include per-client Application Default Credentials. They stay
-  // in the connection options, which only `Client::CreateV4SignedUrl()` and
-  // similar signing calls read. The transports get no credentials, and
+  // Newer google-cloud-cpp builds omit credentials from `DefaultOptions()`;
+  // older builds include per-client Application Default Credentials in the
+  // connection options (which only `Client::CreateV4SignedUrl()` and similar
+  // signing calls read). Either way, the transports get no credentials, and
   // `SharedCredentialsRestClient` adds the authentication headers instead.
   options = storage::internal::DefaultOptions(std::move(options));
   std::string storage_endpoint = options.get<storage::RestEndpointOption>();
