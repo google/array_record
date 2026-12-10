@@ -14,6 +14,10 @@ limitations under the License.
 ==============================================================================*/
 
 #include "cpp/tri_state_ptr.h"
+
+#include <atomic>
+#include <optional>
+#include <thread>  // NOLINT(build/c++11)
 #include <utility>
 
 #include "gtest/gtest.h"
@@ -74,6 +78,29 @@ TEST_F(TriStatePtrTest, SanityTest) {
   foo_unique->mul_value(3);
   EXPECT_EQ(foo_unique->value(), 6);
   EXPECT_EQ(foo_main.state(), TriStatePtr<FooBase>::State::kUnique);
+}
+
+// Releasing the last SharedRef on one thread while another thread calls
+// MakeShared() must leave the pointer in kSharing as long as the new SharedRef
+// is alive. Otherwise WaitAndMakeUnique() or ~TriStatePtr() stop waiting and
+// the object is destroyed while still in use.
+TEST_F(TriStatePtrTest, ConcurrentReleaseAndMakeShared) {
+  constexpr int kIterations = 20000;
+  for (int i = 0; i < kIterations; ++i) {
+    TriStatePtr<FooBase> foo_main(riegeli::Maker<Foo>(1));
+    std::optional<TriStatePtr<FooBase>::SharedRef> first(foo_main.MakeShared());
+    std::atomic<bool> go = false;
+    std::thread releaser([&] {
+      while (!go.load(std::memory_order_acquire)) {
+      }
+      first.reset();
+    });
+    go.store(true, std::memory_order_release);
+    TriStatePtr<FooBase>::SharedRef second = foo_main.MakeShared();
+    releaser.join();
+    ASSERT_EQ(foo_main.state(), TriStatePtr<FooBase>::State::kSharing)
+        << "iteration " << i;
+  }
 }
 
 }  // namespace

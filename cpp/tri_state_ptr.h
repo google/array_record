@@ -19,7 +19,6 @@ limitations under the License.
 #include <stddef.h>
 
 #include <atomic>
-#include <cstdint>
 #include <memory>
 #include <utility>
 
@@ -100,10 +99,10 @@ class TriStatePtr {
     }
 
     ~SharedRef() {
-      int32_t ref_count =
-          parent_->ref_count_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-      if (ref_count == 0) {
-        absl::MutexLock l(&parent_->mu_);
+      // Decrement under `mu_` so that a concurrent `MakeShared()` cannot
+      // revive the count between the decrement and the state update.
+      absl::MutexLock l(parent_->mu_);
+      if (parent_->ref_count_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         parent_->state_ = State::kNoRef;
       }
     }
