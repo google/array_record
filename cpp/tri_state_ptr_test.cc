@@ -14,6 +14,10 @@ limitations under the License.
 ==============================================================================*/
 
 #include "cpp/tri_state_ptr.h"
+
+#include <atomic>
+#include <optional>
+#include <thread>  // NOLINT(build/c++11)
 #include <utility>
 
 #include "gtest/gtest.h"
@@ -74,6 +78,91 @@ TEST_F(TriStatePtrTest, SanityTest) {
   foo_unique->mul_value(3);
   EXPECT_EQ(foo_unique->value(), 6);
   EXPECT_EQ(foo_main.state(), TriStatePtr<FooBase>::State::kUnique);
+}
+
+TEST_F(TriStatePtrTest, SharedRefCopyAssignDifferentParent) {
+  TriStatePtr<FooBase> foo_a(riegeli::Maker<Foo>(10));
+  TriStatePtr<FooBase> foo_b(riegeli::Maker<Foo>(20));
+  {
+    auto ref_a = foo_a.MakeShared();
+    auto ref_b = foo_b.MakeShared();
+    EXPECT_EQ(foo_a.state(), TriStatePtr<FooBase>::State::kSharing);
+    EXPECT_EQ(foo_b.state(), TriStatePtr<FooBase>::State::kSharing);
+
+    ref_a = ref_b;
+    EXPECT_EQ(ref_a->value(), 20);
+    // Reassigning ref_a must release the last reference to foo_a.
+    EXPECT_EQ(foo_a.state(), TriStatePtr<FooBase>::State::kNoRef);
+    EXPECT_EQ(foo_b.state(), TriStatePtr<FooBase>::State::kSharing);
+    auto unique_a = foo_a.WaitAndMakeUnique();
+    EXPECT_EQ(unique_a->value(), 10);
+  }
+  EXPECT_EQ(foo_a.state(), TriStatePtr<FooBase>::State::kNoRef);
+  EXPECT_EQ(foo_b.state(), TriStatePtr<FooBase>::State::kNoRef);
+}
+
+TEST_F(TriStatePtrTest, SharedRefCopyAssignSameParentAndSelf) {
+  TriStatePtr<FooBase> foo_main(riegeli::Maker<Foo>(7));
+  {
+    auto ref1 = foo_main.MakeShared();
+    auto ref2 = foo_main.MakeShared();
+    ref1 = ref2;
+    auto& alias = ref1;
+    ref1 = alias;
+    EXPECT_EQ(ref1->value(), 7);
+    EXPECT_EQ(foo_main.state(), TriStatePtr<FooBase>::State::kSharing);
+  }
+  EXPECT_EQ(foo_main.state(), TriStatePtr<FooBase>::State::kNoRef);
+  auto unique = foo_main.WaitAndMakeUnique();
+  EXPECT_EQ(unique->value(), 7);
+}
+
+TEST_F(TriStatePtrTest, SharedRefMoveConstructAndAssign) {
+  TriStatePtr<FooBase> foo_a(riegeli::Maker<Foo>(1));
+  TriStatePtr<FooBase> foo_b(riegeli::Maker<Foo>(2));
+  {
+    auto ref_a = foo_a.MakeShared();
+    auto ref_b = foo_b.MakeShared();
+    TriStatePtr<FooBase>::SharedRef moved_b(std::move(ref_b));
+    EXPECT_EQ(moved_b->value(), 2);
+
+    // Move-assign across different parents: releases foo_a.
+    ref_a = std::move(moved_b);
+    EXPECT_EQ(ref_a->value(), 2);
+    EXPECT_EQ(foo_a.state(), TriStatePtr<FooBase>::State::kNoRef);
+    EXPECT_EQ(foo_b.state(), TriStatePtr<FooBase>::State::kSharing);
+
+    // Move-assign between two refs to the same parent.
+    auto ref_b2 = foo_b.MakeShared();
+    ref_a = std::move(ref_b2);
+    auto& alias = ref_a;
+    ref_a = std::move(alias);
+    EXPECT_EQ(ref_a->value(), 2);
+    EXPECT_EQ(foo_b.state(), TriStatePtr<FooBase>::State::kSharing);
+  }
+  EXPECT_EQ(foo_a.state(), TriStatePtr<FooBase>::State::kNoRef);
+  EXPECT_EQ(foo_b.state(), TriStatePtr<FooBase>::State::kNoRef);
+}
+
+TEST_F(TriStatePtrTest, SharedRefConcurrentCopyAssignAndMakeShared) {
+  constexpr int kIterations = 5000;
+  TriStatePtr<FooBase> foo_b(riegeli::Maker<Foo>(2));
+  auto ref_b = foo_b.MakeShared();
+  for (int i = 0; i < kIterations; ++i) {
+    TriStatePtr<FooBase> foo_a(riegeli::Maker<Foo>(1));
+    std::optional<TriStatePtr<FooBase>::SharedRef> ref_a(foo_a.MakeShared());
+    std::atomic<bool> go = false;
+    std::thread reassigner([&] {
+      while (!go.load(std::memory_order_acquire)) {
+      }
+      *ref_a = ref_b;
+    });
+    go.store(true, std::memory_order_release);
+    TriStatePtr<FooBase>::SharedRef second = foo_a.MakeShared();
+    reassigner.join();
+    ASSERT_EQ(foo_a.state(), TriStatePtr<FooBase>::State::kSharing)
+        << "iteration " << i;
+  }
 }
 
 }  // namespace
