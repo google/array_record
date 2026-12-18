@@ -199,6 +199,8 @@ def _get_read_instructions(
   def get_read_instruction(
       idx: int, path: PathLikeOrFileInstruction
   ) -> _ReadInstruction:
+    end = 0
+    needs_reader_for_count = False
     if isinstance(path, FileInstruction):
       start = path.skip
       end = path.skip + path.take
@@ -210,6 +212,8 @@ def _get_read_instructions(
     else:
       path = os.fspath(path)
       start = 0  # Using whole file.
+      needs_reader_for_count = True
+    if needs_reader_for_count:
       if readers is not None and _is_gcs_path(path):
         reader = _create_reader(path, reader_options_string)
         readers[idx] = reader  # Stored first, so a failure below closes it.
@@ -232,7 +236,10 @@ def _get_read_instructions(
   )
 
 
-def _create_reader(filename: epath.PathLike, additional_reader_options: str):
+def _create_reader(
+    filename: epath.PathLike,
+    additional_reader_options: str,
+):
   """Returns an ArrayRecordReader for the given filename."""
   reader_options = f"readahead_buffer_size:0,{additional_reader_options}"
   reader = array_record_module.ArrayRecordReader(
@@ -335,9 +342,14 @@ class ArrayRecordDataSource:
     # counting records and kept. Other readers are opened on first read.
     self._readers: List[Any] = [None] * len(paths)
     try:
+      readers_to_keep = (
+          self._readers
+          if _get_flag_value(_GRAIN_REUSE_GCS_READERS)
+          else None
+      )
       self._read_instructions = _get_read_instructions(
           paths,
-          self._readers if _get_flag_value(_GRAIN_REUSE_GCS_READERS) else None,
+          readers_to_keep,
           self._reader_options_string,
       )
     except BaseException:
