@@ -351,7 +351,7 @@ TEST(ArrayRecordWriterOptionsTest, ParsingTest) {
               "group_size:32,"
               "transpose:true,"
               "pad_to_block_boundary:false,"
-              "transpose_bucket_size:256,"
+              "transpose_bucket_size:1048576,"
               "zstd:3,"
               "window_log:20");
     EXPECT_TRUE(
@@ -373,7 +373,7 @@ TEST(ArrayRecordWriterOptionsTest, ParsingTest) {
               "group_size:32,"
               "transpose:true,"
               "pad_to_block_boundary:false,"
-              "transpose_bucket_size:256,"
+              "transpose_bucket_size:1048576,"
               "brotli:6,"
               "window_log:25");
     EXPECT_TRUE(
@@ -396,7 +396,7 @@ TEST(ArrayRecordWriterOptionsTest, ParsingTest) {
               "group_size:32,"
               "transpose:true,"
               "pad_to_block_boundary:false,"
-              "transpose_bucket_size:256,"
+              "transpose_bucket_size:1048576,"
               "zstd:5,"
               "window_log:20");
     EXPECT_TRUE(

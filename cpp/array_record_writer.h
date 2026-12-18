@@ -116,7 +116,7 @@ class ArrayRecordWriterBase : public riegeli::Object {
     //   brotli_level ::= integer in the range [0..11] (default 6)
     //   zstd_level ::= integer in the range [-131072..22] (default 3)
     //   transpose_bucket_size ::= `auto` or a positive integer expressed as
-    //     real with optional suffix [BkKMGTPE]. (default 256)
+    //     real with optional suffix [BkKMGTPE]. (default 1M)
     //   window_log ::= "auto" or integer in the range [10..31]
     // ```
     static absl::StatusOr<Options> FromString(absl::string_view text);
@@ -253,8 +253,9 @@ class ArrayRecordWriterBase : public riegeli::Object {
     }
     bool transpose() const { return transpose_; }
 
-    // Sets the column size for non-proto records.
-    static constexpr uint64_t kDefaultTransposeBucketSize = 256;
+    // Sets the approximate uncompressed bucket size in bytes for
+    // `riegeli::TransposeEncoder`. Default: 1 MiB (`1 << 20`).
+    static constexpr uint64_t kDefaultTransposeBucketSize = uint64_t{1} << 20;
     Options& set_transpose_bucket_size(uint64_t bucket_size) {
       transpose_bucket_size_ = bucket_size;
       return *this;
