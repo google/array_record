@@ -176,7 +176,7 @@ class ParallelForClosure {
     // Handle dynamic batch size.
     if (kIsDynamicBatch) {
       batch_size_ =
-          SeqT::Stride() * std::max(1ul, desired_threads / 4 / n_threads);
+          SeqT::Stride() * std::max<size_t>(1, desired_threads / 4 / n_threads);
     }
 
     reference_count_ += n_threads;

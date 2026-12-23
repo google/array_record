@@ -16,6 +16,11 @@ limitations under the License.
 #ifndef ARRAY_RECORD_CPP_COMMON_H_
 #define ARRAY_RECORD_CPP_COMMON_H_
 
+#include <cstddef>
+#include <iterator>
+#include <tuple>
+#include <utility>
+
 #include "absl/base/attributes.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_format.h"
@@ -158,7 +163,7 @@ constexpr Int DivRoundUp(Int num, DenomInt denom) {
 //      ...
 //    });
 //
-template <ssize_t kStride = 1>
+template <std::ptrdiff_t kStride = 1>
 class SeqWithStride {
  public:
   static constexpr size_t Stride() { return kStride; }
@@ -230,7 +235,8 @@ class SeqWithStride {
       //     for (size_t j : ReverseSeq(sz)) { ... }
       //     for (ssize_t j = sz-1; j >= 0; j -= 5) { ... }
       //
-      return static_cast<ssize_t>(idx_) >= static_cast<ssize_t>(end.idx_);
+      return static_cast<std::ptrdiff_t>(idx_) >=
+             static_cast<std::ptrdiff_t>(end.idx_);
     }
 
    private:
