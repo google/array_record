@@ -289,13 +289,13 @@ ArrayRecordWriterBase::~ArrayRecordWriterBase() = default;
 
 ArrayRecordWriterBase::ArrayRecordWriterBase(
     ArrayRecordWriterBase&& other) noexcept
-    : riegeli::Object(std::move(other)),
+    : riegeli::Object(static_cast<riegeli::Object&&>(other)),
       options_(std::move(other.options_)),
       pool_(other.pool_),
       chunk_encoder_(std::move(other.chunk_encoder_)),
       submit_chunk_callback_(std::move(other.submit_chunk_callback_)) {
   other.pool_ = nullptr;
-  other.Reset(riegeli::kClosed);
+  other.Reset(riegeli::kClosed);  // NOLINT(bugprone-use-after-move)
 }
 
 namespace {

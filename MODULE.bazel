@@ -16,7 +16,7 @@
 # and .github/workflows/publish_release.yml).
 module(
     name = "array_record",
-    version = "0.10.0",
+    version = "0.11.0",
     repo_name = "com_google_array_record",
 )
 
@@ -30,7 +30,6 @@ bazel_dep(name = "boringssl", version = "0.20260413.0")
 bazel_dep(name = "googletest", version = "1.18.0")
 bazel_dep(name = "abseil-cpp", version = "20260817.0")
 bazel_dep(name = "abseil-py", version = "2.1.0")
-bazel_dep(name = "eigen", version = "3.4.0.bcr.3")
 bazel_dep(name = "riegeli", version = "0.0.0-20261117-64d553d")
 bazel_dep(name = "google_cloud_cpp", version = "3.12.0")
 bazel_dep(name = "pybind11_bazel", version = "3.0.0")
