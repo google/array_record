@@ -28,6 +28,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/optimization.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -261,7 +262,8 @@ ArrayRecordReaderBase::~ArrayRecordReaderBase() = default;
 
 ArrayRecordReaderBase::ArrayRecordReaderBase(
     ArrayRecordReaderBase&& other) noexcept
-    : riegeli::Object(std::move(other)), state_(std::move(other.state_)) {
+    : riegeli::Object(static_cast<riegeli::Object&&>(other)),
+      state_(std::move(other.state_)) {
   if (state_->options.index_storage_option() ==
       Options::IndexStorageOption::kOffloaded) {
     OffloadedChunkOffset* chunk_offsets_impl =
@@ -950,7 +952,7 @@ bool ArrayRecordReaderBase::ReadAheadFromBuffer(uint64_t buffer_idx) {
   }
 
   // Used for running one extra task in this thread.
-  std::function<void()> current_task = []{};
+  absl::AnyInvocable<void()> current_task = [] {};
 
   while (state_->future_decoders.size() < max_parallelism) {
     uint64_t buffer_to_add = buffer_idx + state_->future_decoders.size();
@@ -958,10 +960,6 @@ bool ArrayRecordReaderBase::ReadAheadFromBuffer(uint64_t buffer_idx) {
         state_->chunk_offsets->size()) {
       break;
     }
-    // Although our internal ThreadPool takes absl::AnyInvocable which is
-    // movable, OSS ThreadPool only takes std::function which requires all the
-    // captures to be copyable. Therefore we must wrap the promise in a
-    // shared_ptr to copy it over to the scheduled task.
     auto decoder_promise =
         std::make_shared<std::promise<std::vector<ChunkDecoder>>>();
     state_->future_decoders.push(
@@ -1021,9 +1019,9 @@ bool ArrayRecordReaderBase::ReadAheadFromBuffer(uint64_t buffer_idx) {
       decoder_promise->set_value(std::move(decoders));
     };
     if (buffer_to_add == buffer_idx) {
-      current_task = task;
+      current_task = std::move(task);
     } else {
-      state_->pool->Schedule(task);
+      state_->pool->Schedule(std::move(task));
     }
   }
   current_task();
