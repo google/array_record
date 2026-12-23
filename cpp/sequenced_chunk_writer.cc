@@ -35,7 +35,7 @@ namespace array_record {
 bool SequencedChunkWriterBase::CommitFutureChunk(
     std::future<absl::StatusOr<riegeli::Chunk>>&& future_chunk) {
   absl::MutexLock l(mu_);
-  if (!ok()) {
+  if (closed_ || !ok()) {
     return false;
   }
   queue_.push(std::move(future_chunk));
@@ -65,12 +65,21 @@ bool SequencedChunkWriterBase::SubmitFutureChunks(bool block) {
     // When blocking, we block both on mutex acquisition and on future
     // completion.
     absl::MutexLock lock(mu_);
+    if (closed_) {
+      return false;
+    }
     riegeli::ChunkWriter* writer = get_writer();
     while (!queue_.empty()) {
       TrySubmitFirstFutureChunk(writer);
     }
     return ok();
   } else if (mu_.try_lock()) {
+    // Once `Done()` sets `closed_` under `mu_`, `riegeli::Object::Close()`
+    // updates `ObjectState` outside `mu_`; bail out before reading `ok()`.
+    if (closed_) {
+      mu_.unlock();
+      return false;
+    }
     // When non-blocking, we only proceed if we can lock the mutex without
     // blocking, and we only process those futures that are ready. We need
     // to unlock the mutex manually in this case, and take care to call ok()
@@ -146,15 +155,19 @@ void SequencedChunkWriterBase::Initialize() {
 }
 
 void SequencedChunkWriterBase::Done() {
-  if (!SubmitFutureChunks(true)) {
-    Fail(absl::InternalError("Unable to submit pending chunks"));
-    return;
+  absl::MutexLock lock(mu_);
+  riegeli::ChunkWriter* chunk_writer = get_writer();
+  while (!queue_.empty()) {
+    TrySubmitFirstFutureChunk(chunk_writer);
   }
-  auto* chunk_writer = get_writer();
-  if (!chunk_writer->Close()) {
+  if (!ok()) {
+    Fail(absl::InternalError("Unable to submit pending chunks"));
+  } else if (!chunk_writer->Close()) {
     Fail(riegeli::Annotate(chunk_writer->status(),
                            "Failed to close chunk_writer"));
   }
+  closed_ = true;
+  callback_ = nullptr;
 }
 
 }  // namespace array_record

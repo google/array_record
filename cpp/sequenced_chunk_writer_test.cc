@@ -117,6 +117,7 @@ class TestCommitChunkCallback
 };
 
 TEST(SequencedChunkWriterTest, SanityTestCodeSnippet) {
+  auto pool = ArrayRecordGlobalPool();
   std::string encoded;
   auto callback = TestCommitChunkCallback();
 
@@ -125,6 +126,7 @@ TEST(SequencedChunkWriterTest, SanityTestCodeSnippet) {
   writer->set_submit_chunk_callback(&callback);
   ASSERT_TRUE(writer->ok()) << writer->status();
 
+  std::vector<std::future<void>> scheduled_tasks;
   for (auto i : Seq(3)) {
     std::packaged_task<absl::StatusOr<riegeli::Chunk>()> encoding_task([i] {
       riegeli::Chunk chunk;
@@ -145,14 +147,25 @@ TEST(SequencedChunkWriterTest, SanityTestCodeSnippet) {
       return chunk;
     });
     ASSERT_TRUE(writer->CommitFutureChunk(encoding_task.get_future()));
-    encoding_task();
-    writer->SubmitFutureChunks(false);
+    std::promise<void> done_promise;
+    scheduled_tasks.push_back(done_promise.get_future());
+    pool->Schedule([writer, encoding_task = std::move(encoding_task),
+                    done_promise = std::move(done_promise)]() mutable {
+      encoding_task();
+      writer->SubmitFutureChunks(false);
+      done_promise.set_value();
+    });
   }
   // Calling SubmitFutureChunks(true) blocks the current thread until all
   // encoding tasks complete.
   EXPECT_TRUE(writer->SubmitFutureChunks(true));
   // Paddings should not cause any failure.
   EXPECT_TRUE(writer->Close());
+  // Ensure worker lambdas drop their `writer` references before `encoded` goes
+  // out of scope.
+  for (auto& task : scheduled_tasks) {
+    task.wait();
+  }
 
   // File produced by SequencedChunkWriter should be a valid riegeli file.
   auto reader =

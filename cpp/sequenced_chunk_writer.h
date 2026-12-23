@@ -176,6 +176,7 @@ class SequencedChunkWriterBase : public riegeli::Object {
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   mutable absl::Mutex mu_;
+  bool closed_ ABSL_GUARDED_BY(mu_) = false;
   bool pad_to_block_boundary_ ABSL_GUARDED_BY(mu_) = false;
   SubmitChunkCallback* callback_ ABSL_GUARDED_BY(mu_) = nullptr;
 
