@@ -283,19 +283,19 @@ class ArrayRecordWriterBase::SubmitChunkCallback
 };
 
 ArrayRecordWriterBase::ArrayRecordWriterBase(Options options,
-                                             ARThreadPool* pool)
+                                             ARThreadPoolRef pool)
     : options_(std::move(options)), pool_(pool) {}
 ArrayRecordWriterBase::~ArrayRecordWriterBase() = default;
 
 ArrayRecordWriterBase::ArrayRecordWriterBase(
     ArrayRecordWriterBase&& other) noexcept
-    : riegeli::Object(std::move(other)),
+    : riegeli::Object(static_cast<riegeli::Object&&>(other)),
       options_(std::move(other.options_)),
       pool_(other.pool_),
       chunk_encoder_(std::move(other.chunk_encoder_)),
       submit_chunk_callback_(std::move(other.submit_chunk_callback_)) {
   other.pool_ = nullptr;
-  other.Reset(riegeli::kClosed);
+  other.Reset(riegeli::kClosed);  // NOLINT(bugprone-use-after-move)
 }
 
 namespace {
@@ -323,7 +323,7 @@ ArrayRecordWriterBase& ArrayRecordWriterBase::operator=(
 void ArrayRecordWriterBase::Initialize() {
   uint32_t max_parallelism = 1;
   if (pool_) {
-    max_parallelism = pool_->NumThreads();
+    max_parallelism = pool_.NumThreads();
     if (options_.max_parallelism().has_value()) {
       max_parallelism =
           std::min(max_parallelism, options_.max_parallelism().value());
@@ -452,7 +452,7 @@ bool ArrayRecordWriterBase::WriteRecordImpl(Record&& record) {
       std::shared_ptr<riegeli::ChunkEncoder> shared_encoder =
           std::move(encoder);
       submit_chunk_callback_->TrackConcurrentChunkWriters();
-      pool_->Schedule([writer, shared_encoder, chunk_promise]() mutable {
+      pool_.Schedule([writer, shared_encoder, chunk_promise]() mutable {
         AR_ENDO_TASK("Encode riegeli chunk");
         chunk_promise->set_value(EncodeChunk(shared_encoder.get()));
         writer->SubmitFutureChunks(false);

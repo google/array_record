@@ -57,8 +57,21 @@ cc_library(
     srcs = ["thread_pool.cc"],
     hdrs = ["thread_pool.h"],
     deps = [
+        "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/flags:flag",
-        "@eigen//:eigen",
+        "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/synchronization",
+    ],
+)
+
+cc_test(
+    name = "thread_pool_test",
+    size = "small",
+    srcs = ["thread_pool_test.cc"],
+    deps = [
+        ":thread_pool",
+        "@abseil-cpp//absl/synchronization",
+        "@googletest//:gtest_main",
     ],
 )
 
@@ -68,7 +81,6 @@ cc_library(
     deps = [
         ":common",
         ":thread_pool",
-        "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/synchronization",
     ],
@@ -203,7 +215,6 @@ cc_test(
         "@abseil-cpp//absl/types:span",
         "@googletest//:gtest_main",
         "@riegeli//riegeli/base:initializer",
-        "@riegeli//riegeli/base:shared_ptr",
         "@riegeli//riegeli/bytes:chain_writer",
         "@riegeli//riegeli/bytes:cord_writer",
         "@riegeli//riegeli/bytes:string_reader",

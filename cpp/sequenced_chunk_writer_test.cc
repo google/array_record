@@ -117,6 +117,7 @@ class TestCommitChunkCallback
 };
 
 TEST(SequencedChunkWriterTest, SanityTestCodeSnippet) {
+  auto pool = ArrayRecordGlobalPool();
   std::string encoded;
   auto callback = TestCommitChunkCallback();
 
@@ -145,8 +146,10 @@ TEST(SequencedChunkWriterTest, SanityTestCodeSnippet) {
       return chunk;
     });
     ASSERT_TRUE(writer->CommitFutureChunk(encoding_task.get_future()));
-    encoding_task();
-    writer->SubmitFutureChunks(false);
+    pool->Schedule([=, encoding_task = std::move(encoding_task)]() mutable {
+      encoding_task();
+      writer->SubmitFutureChunks(false);
+    });
   }
   // Calling SubmitFutureChunks(true) blocks the current thread until all
   // encoding tasks complete.
