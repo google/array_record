@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <future>  // NOLINT(build/c++11)
 #include <limits>
 #include <memory>
@@ -31,6 +32,7 @@ limitations under the License.
 #include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/cord.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
@@ -40,14 +42,21 @@ limitations under the License.
 #include "cpp/masked_reader.h"
 #include "cpp/parallel_for.h"
 #include "cpp/thread_pool.h"
+#include "cpp/tri_state_ptr.h"
 #include "google/protobuf/message_lite.h"
 #include "riegeli/base/object.h"
 #include "riegeli/base/options_parser.h"
 #include "riegeli/base/status.h"
 #include "riegeli/base/types.h"
+#include "riegeli/bytes/cord_reader.h"
+#include "riegeli/bytes/pullable_reader.h"
 #include "riegeli/bytes/reader.h"
+#include "riegeli/bytes/string_reader.h"
 #include "riegeli/chunk_encoding/chunk.h"
 #include "riegeli/chunk_encoding/chunk_decoder.h"
+#include "riegeli/chunk_encoding/constants.h"
+#include "riegeli/chunk_encoding/hash.h"
+#include "riegeli/chunk_encoding/simple_decoder.h"
 #include "riegeli/records/chunk_reader.h"
 
 namespace array_record {
@@ -55,6 +64,389 @@ namespace array_record {
 // The 64KB block holding the postscript at the end of the file.
 constexpr size_t kRiegeliBlockSize =
     ArrayRecordReaderBase::Options::kPostscriptBytes;
+
+// Riegeli block header size (24 bytes at every 64 KiB block boundary).
+constexpr uint64_t kBlockHeaderSize = 24;
+constexpr uint64_t kUsableBlockSize = kRiegeliBlockSize - kBlockHeaderSize;
+
+// How many bytes remain until the end of the 64 KiB Riegeli block
+// (0 at a block boundary).
+inline uint64_t RemainingInBlock(uint64_t pos) {
+  return (-pos) % kRiegeliBlockSize;
+}
+
+// Removes Riegeli block headers that interrupt a chunk read starting at
+// `position` in the file.
+absl::Cord RemoveBlockHeaders(const absl::Cord& chunk, uint64_t position) {
+  uint64_t bytes_in_block = RemainingInBlock(position);
+  if (bytes_in_block >= chunk.size()) {
+    return chunk;
+  }
+  absl::Cord result;
+  uint64_t pos = 0;
+  if (bytes_in_block == 0) {
+    pos = kBlockHeaderSize;
+    bytes_in_block = kUsableBlockSize;
+  }
+  while (pos < chunk.size()) {
+    const uint64_t remaining = chunk.size() - pos;
+    if (remaining <= bytes_in_block) {
+      result.Append(chunk.Subcord(pos, remaining));
+      break;
+    }
+    result.Append(chunk.Subcord(pos, bytes_in_block));
+    pos += bytes_in_block + kBlockHeaderSize;
+    bytes_in_block = kUsableBlockSize;
+  }
+  return result;
+}
+
+// In-place variant of `RemoveBlockHeaders` for contiguous buffers.
+void RemoveBlockHeadersInPlace(std::string& chunk, uint64_t position) {
+  uint64_t bytes_in_block = RemainingInBlock(position);
+  if (bytes_in_block >= chunk.size()) {
+    return;
+  }
+  size_t read_pos = 0;
+  size_t write_pos = 0;
+  if (bytes_in_block == 0) {
+    read_pos = kBlockHeaderSize;
+    bytes_in_block = kUsableBlockSize;
+  }
+  while (read_pos < chunk.size()) {
+    const size_t remaining = chunk.size() - read_pos;
+    if (remaining <= bytes_in_block) {
+      if (write_pos != read_pos) {
+        std::memmove(chunk.data() + write_pos, chunk.data() + read_pos,
+                     remaining);
+      }
+      write_pos += remaining;
+      break;
+    }
+    if (write_pos != read_pos) {
+      std::memmove(chunk.data() + write_pos, chunk.data() + read_pos,
+                   bytes_in_block);
+    }
+    write_pos += bytes_in_block;
+    read_pos += bytes_in_block + kBlockHeaderSize;
+    bytes_in_block = kUsableBlockSize;
+  }
+  chunk.resize(write_pos);
+}
+
+// Decodes a single-record chunk (`group_size:1`) from `data_reader`, which
+// must contain exactly `header.data_size()` bytes of chunk payload.
+template <typename OutputT>
+absl::Status DecodeSingleRecordFromChunk(const riegeli::ChunkHeader& header,
+                                         riegeli::Reader& data_reader,
+                                         OutputT& record) {
+  if (ABSL_PREDICT_FALSE(header.num_records() != 1)) {
+    return InvalidArgumentError(
+        "Expected single-record chunk (num_records == 1) but got %d records.",
+        header.num_records());
+  }
+  if (ABSL_PREDICT_TRUE(header.chunk_type() == riegeli::ChunkType::kSimple)) {
+    riegeli::SimpleDecoder decoder;
+    std::vector<size_t> limits;
+    if (ABSL_PREDICT_FALSE(!decoder.Decode(&data_reader, header.num_records(),
+                                           header.decoded_data_size(),
+                                           limits))) {
+      return decoder.status();
+    }
+    if (ABSL_PREDICT_FALSE(limits.size() != 1)) {
+      return InternalError("Expected single record but got %d limits.",
+                           limits.size());
+    }
+    if (ABSL_PREDICT_FALSE(
+            !decoder.reader().Read(header.decoded_data_size(), record))) {
+      return decoder.reader().StatusOrAnnotate(
+          absl::InvalidArgumentError("Reading record value failed"));
+    }
+    if (ABSL_PREDICT_FALSE(!decoder.VerifyEndAndClose())) {
+      return decoder.status();
+    }
+    if (ABSL_PREDICT_FALSE(!data_reader.VerifyEndAndClose())) {
+      return data_reader.status();
+    }
+    return absl::OkStatus();
+  }
+  // Fallback for non-simple chunks (e.g. ChunkType::kTransposed).
+  riegeli::Chunk chunk;
+  chunk.header = header;
+  if (ABSL_PREDICT_FALSE(!data_reader.Read(header.data_size(), chunk.data))) {
+    return data_reader.StatusOrAnnotate(
+        absl::InvalidArgumentError("Reading chunk data failed"));
+  }
+  riegeli::ChunkDecoder decoder;
+  if (ABSL_PREDICT_FALSE(!decoder.Decode(chunk))) {
+    return decoder.status();
+  }
+  if (ABSL_PREDICT_FALSE(decoder.num_records() != 1)) {
+    return InternalError("Expected single record but got %d records.",
+                         decoder.num_records());
+  }
+  if (ABSL_PREDICT_FALSE(!decoder.ReadRecord(record))) {
+    return decoder.status();
+  }
+  if (ABSL_PREDICT_FALSE(!decoder.Close())) {
+    return decoder.status();
+  }
+  return absl::OkStatus();
+}
+
+// Decodes a single-record chunk (`num_records == 1`) directly into a
+// caller-allocated destination buffer. For `ChunkType::kSimple`, reads directly
+// into `*dest` so `BufferedReader`/`ZstdReader` can decompress in-place with
+// `ZSTD_d_stableOutBuffer` and zero intermediate copies.
+absl::Status DecodeSingleRecordFromChunk(
+    const riegeli::ChunkHeader& header, riegeli::Reader& data_reader,
+    absl::FunctionRef<absl::StatusOr<char*>(size_t)> alloc_dest) {
+  if (ABSL_PREDICT_FALSE(header.num_records() != 1)) {
+    return InvalidArgumentError(
+        "Expected single-record chunk (num_records == 1) but got %d records.",
+        header.num_records());
+  }
+  if (ABSL_PREDICT_TRUE(header.chunk_type() == riegeli::ChunkType::kSimple)) {
+    riegeli::SimpleDecoder decoder;
+    std::vector<size_t> limits;
+    if (ABSL_PREDICT_FALSE(!decoder.Decode(&data_reader, header.num_records(),
+                                           header.decoded_data_size(),
+                                           limits))) {
+      return decoder.status();
+    }
+    if (ABSL_PREDICT_FALSE(limits.size() != 1)) {
+      return InternalError("Expected single record but got %d limits.",
+                           limits.size());
+    }
+    const size_t decoded_size = static_cast<size_t>(header.decoded_data_size());
+    absl::StatusOr<char*> dest = alloc_dest(decoded_size);
+    if (ABSL_PREDICT_FALSE(!dest.ok())) {
+      return dest.status();
+    }
+    if (decoded_size > 0 &&
+        ABSL_PREDICT_FALSE(!decoder.reader().Read(decoded_size, *dest))) {
+      return decoder.reader().StatusOrAnnotate(
+          absl::InvalidArgumentError("Reading record value failed"));
+    }
+    if (ABSL_PREDICT_FALSE(!decoder.VerifyEndAndClose())) {
+      return decoder.status();
+    }
+    if (ABSL_PREDICT_FALSE(!data_reader.VerifyEndAndClose())) {
+      return data_reader.status();
+    }
+    return absl::OkStatus();
+  }
+  // Fallback for non-simple chunks (e.g. ChunkType::kTransposed).
+  riegeli::Chunk chunk;
+  chunk.header = header;
+  if (ABSL_PREDICT_FALSE(!data_reader.Read(header.data_size(), chunk.data))) {
+    return data_reader.StatusOrAnnotate(
+        absl::InvalidArgumentError("Reading chunk data failed"));
+  }
+  riegeli::ChunkDecoder decoder;
+  if (ABSL_PREDICT_FALSE(!decoder.Decode(chunk))) {
+    return decoder.status();
+  }
+  if (ABSL_PREDICT_FALSE(decoder.num_records() != 1)) {
+    return InternalError("Expected single record but got %d records.",
+                         decoder.num_records());
+  }
+  absl::string_view record_view;
+  if (ABSL_PREDICT_FALSE(!decoder.ReadRecord(record_view))) {
+    return decoder.status();
+  }
+  absl::StatusOr<char*> dest = alloc_dest(record_view.size());
+  if (ABSL_PREDICT_FALSE(!dest.ok())) {
+    return dest.status();
+  }
+  if (!record_view.empty()) {
+    std::memcpy(*dest, record_view.data(), record_view.size());
+  }
+  if (ABSL_PREDICT_FALSE(!decoder.Close())) {
+    return decoder.status();
+  }
+  return absl::OkStatus();
+}
+
+// Strips Riegeli block headers from `raw_chunk` (read starting at `position`),
+// validates the chunk header (and payload data hash when `verify_checksum` is
+// true), and decodes the single record into `record`.
+template <typename OutputT>
+absl::Status DecodeRawCordChunk(const absl::Cord& raw_chunk, uint64_t position,
+                                bool verify_checksum, OutputT&& record) {
+  absl::Cord chunk = RemoveBlockHeaders(raw_chunk, position);
+  riegeli::ChunkHeader chunk_header;
+  if (ABSL_PREDICT_FALSE(chunk.size() < chunk_header.size())) {
+    return InvalidArgumentError(
+        "Truncated chunk header at offset %d: got %d bytes", position,
+        chunk.size());
+  }
+  size_t header_copied = 0;
+  for (absl::string_view fragment : chunk.Chunks()) {
+    const size_t n =
+        std::min(fragment.size(), chunk_header.size() - header_copied);
+    std::memcpy(chunk_header.bytes() + header_copied, fragment.data(), n);
+    header_copied += n;
+    if (header_copied == chunk_header.size()) break;
+  }
+  if (ABSL_PREDICT_FALSE(chunk_header.computed_header_hash() !=
+                         chunk_header.stored_header_hash())) {
+    return InvalidArgumentError(
+        "Corrupted Riegeli/records file: chunk header hash mismatch at "
+        "offset %d",
+        position);
+  }
+  const uint64_t available_data = chunk.size() - chunk_header.size();
+  if (ABSL_PREDICT_FALSE(chunk_header.data_size() > available_data)) {
+    return InvalidArgumentError(
+        "Data size in chunk was %d bytes but expected %d", available_data,
+        chunk_header.data_size());
+  }
+  absl::Cord chunk_data =
+      chunk.Subcord(chunk_header.size(), chunk_header.data_size());
+  if (verify_checksum) {
+    const uint64_t computed_data_hash =
+        riegeli::chunk_encoding_internal::Hash(chunk_data.Flatten());
+    if (ABSL_PREDICT_FALSE(computed_data_hash != chunk_header.data_hash())) {
+      return InvalidArgumentError(
+          "Corrupted Riegeli/records file: chunk data hash mismatch at "
+          "offset %d",
+          position);
+    }
+  }
+  riegeli::CordReader<> cord_reader(&chunk_data);
+  return DecodeSingleRecordFromChunk(chunk_header, cord_reader,
+                                     std::forward<OutputT>(record));
+}
+
+// Fast path for reading a single `group_size:1` chunk directly from
+// `backing_reader`, avoiding `DefaultChunkReader` and `ChunkDecoder` overhead.
+// Takes `backing_reader` by value and releases the `TriStatePtr::SharedRef` as
+// soon as the raw chunk bytes are read, before decoding or invoking any
+// caller-supplied buffer allocator (preventing lock-order inversions when
+// callers acquire external locks such as the Python GIL during allocation).
+// Uses each backing reader's direct-read path (`Read(num_bytes, absl::Cord&)`
+// for `PullableReader`, `Read(num_bytes, std::string&)` for `BufferedReader`
+// such as `GcsReader`/`FdReader`) so large reads bypass small internal buffers.
+template <typename OutputT>
+absl::Status ReadSingleRecordChunk(
+    TriStatePtr<riegeli::Reader>::SharedRef backing_reader, uint64_t position,
+    uint64_t num_bytes, bool verify_checksum, OutputT&& record) {
+  if (ABSL_PREDICT_FALSE(!backing_reader->ok())) {
+    return backing_reader->status().ok()
+               ? absl::FailedPreconditionError("ArrayRecordReader is closed")
+               : backing_reader->status();
+  }
+  if (ABSL_PREDICT_FALSE(num_bytes < riegeli::ChunkHeader::size())) {
+    return InvalidArgumentError(
+        "Truncated chunk at offset %d: length %d is smaller than chunk header",
+        position, num_bytes);
+  }
+  if (ABSL_PREDICT_FALSE(RemainingInBlock(position) >= kUsableBlockSize)) {
+    return InvalidArgumentError("Invalid chunk boundary: %d", position);
+  }
+
+  std::unique_ptr<riegeli::Reader> sub_reader =
+      backing_reader->NewReader(position, num_bytes);
+  if (ABSL_PREDICT_FALSE(sub_reader == nullptr)) {
+    return backing_reader->ok()
+               ? InvalidArgumentError("Could not create reader at offset %d",
+                                      position)
+               : backing_reader->status();
+  }
+  if (dynamic_cast<riegeli::PullableReader*>(sub_reader.get()) != nullptr) {
+    // `PullableReader` subclasses override `ReadBehindScratch(length, Cord&)`
+    // for direct reads without looping in `buffer_size` chunks.
+    absl::Cord raw_chunk;
+    const bool read_ok = sub_reader->Read(num_bytes, raw_chunk);
+    absl::Status sub_status;
+    if (ABSL_PREDICT_FALSE(!read_ok)) {
+      if (!sub_reader->ok() && absl::IsOutOfRange(sub_reader->status())) {
+        sub_status = InvalidArgumentError(
+            "Truncated file: incomplete chunk at offset %d (read %d bytes, "
+            "expected %d): %s",
+            position, raw_chunk.size(), num_bytes,
+            sub_reader->status().message());
+      } else {
+        sub_status = sub_reader->StatusOrAnnotate(InvalidArgumentError(
+            "Truncated file: incomplete chunk at offset %d (read %d bytes, "
+            "expected %d)",
+            position, raw_chunk.size(), num_bytes));
+      }
+    }
+    sub_reader.reset();
+    // Release `SharedRef` before decoding/allocating output buffers.
+    backing_reader = TriStatePtr<riegeli::Reader>::SharedRef(nullptr);
+    if (ABSL_PREDICT_FALSE(!read_ok)) {
+      return sub_status;
+    }
+    return DecodeRawCordChunk(raw_chunk, position, verify_checksum,
+                              std::forward<OutputT>(record));
+  }
+  // `BufferedReader` subclasses (e.g. `GcsReader`, `FdReader`) and
+  // `riegeli::tensorflow::FileReaderBase` issue a single direct read on
+  // `Read(num_bytes, std::string&)` / `Read(num_bytes, char*)` when
+  // `num_bytes >= buffer_size`.
+  std::string raw_chunk;
+  const bool read_ok = sub_reader->Read(num_bytes, raw_chunk);
+  absl::Status sub_status;
+  if (ABSL_PREDICT_FALSE(!read_ok)) {
+    if (!sub_reader->ok() && absl::IsOutOfRange(sub_reader->status())) {
+      sub_status = InvalidArgumentError(
+          "Truncated file: incomplete chunk at offset %d (read %d bytes, "
+          "expected %d): %s",
+          position, raw_chunk.size(), num_bytes,
+          sub_reader->status().message());
+    } else {
+      sub_status = sub_reader->StatusOrAnnotate(InvalidArgumentError(
+          "Truncated file: incomplete chunk at offset %d (read %d bytes, "
+          "expected %d)",
+          position, raw_chunk.size(), num_bytes));
+    }
+  }
+  sub_reader.reset();
+  // Release `SharedRef` before decoding/allocating output buffers.
+  backing_reader = TriStatePtr<riegeli::Reader>::SharedRef(nullptr);
+  if (ABSL_PREDICT_FALSE(!read_ok)) {
+    return sub_status;
+  }
+  RemoveBlockHeadersInPlace(raw_chunk, position);
+  riegeli::ChunkHeader chunk_header;
+  if (ABSL_PREDICT_FALSE(raw_chunk.size() < chunk_header.size())) {
+    return InvalidArgumentError(
+        "Truncated chunk header at offset %d: got %d bytes", position,
+        raw_chunk.size());
+  }
+  std::memcpy(chunk_header.bytes(), raw_chunk.data(), chunk_header.size());
+  if (ABSL_PREDICT_FALSE(chunk_header.computed_header_hash() !=
+                         chunk_header.stored_header_hash())) {
+    return InvalidArgumentError(
+        "Corrupted Riegeli/records file: chunk header hash mismatch at "
+        "offset %d",
+        position);
+  }
+  const uint64_t available_data = raw_chunk.size() - chunk_header.size();
+  if (ABSL_PREDICT_FALSE(chunk_header.data_size() > available_data)) {
+    return InvalidArgumentError(
+        "Data size in chunk was %d bytes but expected %d", available_data,
+        chunk_header.data_size());
+  }
+  absl::string_view chunk_data(raw_chunk.data() + chunk_header.size(),
+                               chunk_header.data_size());
+  if (verify_checksum) {
+    const uint64_t computed_data_hash =
+        riegeli::chunk_encoding_internal::Hash(chunk_data);
+    if (ABSL_PREDICT_FALSE(computed_data_hash != chunk_header.data_hash())) {
+      return InvalidArgumentError(
+          "Corrupted Riegeli/records file: chunk data hash mismatch at "
+          "offset %d",
+          position);
+    }
+  }
+  riegeli::StringReader<> string_reader(chunk_data);
+  return DecodeSingleRecordFromChunk(chunk_header, string_reader,
+                                     std::forward<OutputT>(record));
+}
 
 // This number should rarely change unless there's a new great layout design
 // that wasn't backward compatible and justifies its performance and reliability
@@ -203,6 +595,11 @@ ArrayRecordReaderBase::Options::FromString(absl::string_view text) {
           ValueParser::Bytes(/*min_value=*/0,
                              /*max_value=*/1024 * 1024 * 1024,
                              &footer_prefetch_bytes)));
+  // Chunk data checksum verification
+  options_parser.AddOption(
+      "verify_checksum",
+      ValueParser::Enum({{"", true}, {"true", true}, {"false", false}},
+                        &options.verify_checksum_));
   if (!options_parser.FromString(text)) {
     return options_parser.status();
   }
@@ -289,6 +686,85 @@ ArrayRecordReaderBase& ArrayRecordReaderBase::operator=(
   return *this;
 }
 
+// Reads a chunk from `src` starting at `src.pos()`.
+//
+// When `verify_checksum` is true, delegates to `riegeli::DefaultChunkReader`
+// (verifying block headers, chunk header hash, and chunk payload data hash).
+// When `verify_checksum` is false, skips block headers, validates the chunk
+// header hash, and reads the chunk payload into `chunk.data` without computing
+// `chunk.header.data_hash()`.
+//
+// If `chunk_length` is not `nullptr`, `verify_checksum` must be true and
+// `*chunk_length` is set to the distance from the starting position to the end
+// of the chunk read.
+absl::Status ReadChunkFromReader(Reader& src, Chunk& chunk,
+                                 bool verify_checksum,
+                                 uint64_t* chunk_length = nullptr) {
+  const uint64_t start_pos = src.pos();
+  if (verify_checksum) {
+    riegeli::DefaultChunkReader<> chunk_reader(&src);
+    if (ABSL_PREDICT_FALSE(!chunk_reader.ReadChunk(chunk))) {
+      return chunk_reader.status();
+    }
+    if (chunk_length != nullptr) *chunk_length = chunk_reader.pos() - start_pos;
+    if (ABSL_PREDICT_FALSE(!chunk_reader.Close())) {
+      return chunk_reader.status();
+    }
+    return absl::OkStatus();
+  }
+  if (ABSL_PREDICT_FALSE(!src.ok()) && src.available() == 0) {
+    return src.status();
+  }
+  if (ABSL_PREDICT_FALSE(RemainingInBlock(start_pos) >= kUsableBlockSize)) {
+    return InvalidArgumentError("Invalid chunk boundary: %d", start_pos);
+  }
+  size_t header_read = 0;
+  while (header_read < chunk.header.size()) {
+    if (src.pos() % kRiegeliBlockSize == 0) {
+      if (ABSL_PREDICT_FALSE(!src.Skip(kBlockHeaderSize))) {
+        return src.StatusOrAnnotate(InvalidArgumentError(
+            "Truncated Riegeli/records file at offset %d", start_pos));
+      }
+    }
+    const size_t to_read = std::min<size_t>(
+        chunk.header.size() - header_read,
+        static_cast<size_t>(RemainingInBlock(src.pos())));
+    if (ABSL_PREDICT_FALSE(
+            !src.Read(to_read, chunk.header.bytes() + header_read))) {
+      return src.StatusOrAnnotate(InvalidArgumentError(
+          "Truncated Riegeli/records file at offset %d", start_pos));
+    }
+    header_read += to_read;
+  }
+  if (ABSL_PREDICT_FALSE(chunk.header.computed_header_hash() !=
+                         chunk.header.stored_header_hash())) {
+    return InvalidArgumentError(
+        "Corrupted Riegeli/records file: chunk header hash mismatch at "
+        "offset %d",
+        start_pos);
+  }
+  chunk.data.Clear();
+  while (chunk.data.size() < chunk.header.data_size()) {
+    if (src.pos() % kRiegeliBlockSize == 0) {
+      if (ABSL_PREDICT_FALSE(!src.Skip(kBlockHeaderSize))) {
+        return src.StatusOrAnnotate(InvalidArgumentError(
+            "Truncated Riegeli/records file at offset %d", start_pos));
+      }
+    }
+    const size_t to_read = static_cast<size_t>(std::min<uint64_t>(
+        chunk.header.data_size() - chunk.data.size(),
+        RemainingInBlock(src.pos())));
+    if (ABSL_PREDICT_FALSE(!src.ReadAndAppend(to_read, chunk.data))) {
+      return src.StatusOrAnnotate(InvalidArgumentError(
+          "Truncated Riegeli/records file at offset %d", start_pos));
+    }
+  }
+  if (chunk_length != nullptr) {
+    *chunk_length = src.pos() - start_pos;
+  }
+  return absl::OkStatus();
+}
+
 // After the first access to the underlying `riegeli::Reader`, the lazily
 // evaluated variables for random access are all initialized. Therefore it's
 // safe to access the reader from multiple threads later on, even though the
@@ -297,7 +773,8 @@ ArrayRecordReaderBase& ArrayRecordReaderBase::operator=(
 // If `chunk_length` is not `nullptr`, it is set to the distance from `pos` to
 // the end of the chunk read.
 ChunkDecoder ReadChunk(Reader& reader, size_t pos, size_t len,
-                       uint64_t* chunk_length = nullptr) {
+                       uint64_t* chunk_length = nullptr,
+                       bool verify_checksum = true) {
   ChunkDecoder decoder;
   if (!reader.ok()) {
     decoder.Fail(reader.status());
@@ -308,13 +785,13 @@ ChunkDecoder ReadChunk(Reader& reader, size_t pos, size_t len,
     decoder.Fail(masked_reader.status());
     return decoder;
   }
-  auto chunk_reader = riegeli::DefaultChunkReader<>(&masked_reader);
   Chunk chunk;
-  if (!chunk_reader.ReadChunk(chunk)) {
-    decoder.Fail(chunk_reader.status());
+  absl::Status read_status =
+      ReadChunkFromReader(masked_reader, chunk, verify_checksum, chunk_length);
+  if (ABSL_PREDICT_FALSE(!read_status.ok())) {
+    decoder.Fail(std::move(read_status));
     return decoder;
   }
-  if (chunk_length != nullptr) *chunk_length = chunk_reader.pos() - pos;
   decoder.Decode(chunk);
   return decoder;
 }
@@ -491,7 +968,14 @@ void ArrayRecordReaderBase::Initialize() {
         break;
     }
 
-    if (!state_->chunk_offsets->empty()) {
+    if (state_->chunk_offsets->empty()) {
+      if (state_->num_records > 0) {
+        Fail(InvalidArgumentError(
+            "Invalid footer: num_records is %d but num_chunks is 0",
+            state_->num_records));
+        return;
+      }
+    } else {
       if (state_->record_group_size <= 0) {
         Fail(InvalidArgumentError("record_group_size cannot be zero"));
         return;
@@ -560,10 +1044,11 @@ absl::Status ArrayRecordReaderBase::ParallelReadRecords(
              ++chunk_idx) {
           AR_ENDO_SCOPE("ChunkReader+ChunkDecoder");
           masked_reader.Seek((*state_->chunk_offsets)[chunk_idx]);
-          riegeli::DefaultChunkReader<> chunk_reader(&masked_reader);
           Chunk chunk;
-          if (ABSL_PREDICT_FALSE(!chunk_reader.ReadChunk(chunk))) {
-            return chunk_reader.status();
+          absl::Status chunk_status = ReadChunkFromReader(
+              masked_reader, chunk, state_->options.verify_checksum());
+          if (ABSL_PREDICT_FALSE(!chunk_status.ok())) {
+            return chunk_status;
           }
           ChunkDecoder decoder;
           if (ABSL_PREDICT_FALSE(!decoder.Decode(chunk))) {
@@ -582,9 +1067,6 @@ absl::Status ArrayRecordReaderBase::ParallelReadRecords(
           }
           if (ABSL_PREDICT_FALSE(!decoder.Close())) {
             return decoder.status();
-          }
-          if (ABSL_PREDICT_FALSE(!chunk_reader.Close())) {
-            return chunk_reader.status();
           }
         }
         return absl::OkStatus();
@@ -605,6 +1087,17 @@ absl::Status ArrayRecordReaderBase::ParallelReadRecordsInRange(
   if (end > NumRecords() || begin >= end) {
     return InvalidArgumentError("Invalid range [%d, %d). Total records: %d",
                                 begin, end, NumRecords());
+  }
+  if (end == begin + 1) {
+    std::string record;
+    absl::Status read_status = ReadRecordWithIndex(begin, record);
+    if (ABSL_PREDICT_FALSE(!read_status.ok())) {
+      return read_status;
+    }
+    return callback(begin, record);
+  }
+  if (ABSL_PREDICT_FALSE(state_->record_group_size == 0)) {
+    return InvalidArgumentError("record_group_size cannot be zero");
   }
   uint64_t chunk_idx_begin = begin / state_->record_group_size;
   uint64_t chunk_idx_end =
@@ -645,10 +1138,11 @@ absl::Status ArrayRecordReaderBase::ParallelReadRecordsInRange(
              ++chunk_idx) {
           AR_ENDO_SCOPE("ChunkReader+ChunkDecoder");
           masked_reader.Seek((*state_->chunk_offsets)[chunk_idx]);
-          riegeli::DefaultChunkReader<> chunk_reader(&masked_reader);
           Chunk chunk;
-          if (ABSL_PREDICT_FALSE(!chunk_reader.ReadChunk(chunk))) {
-            return chunk_reader.status();
+          absl::Status chunk_status = ReadChunkFromReader(
+              masked_reader, chunk, state_->options.verify_checksum());
+          if (ABSL_PREDICT_FALSE(!chunk_status.ok())) {
+            return chunk_status;
           }
           ChunkDecoder decoder;
           if (ABSL_PREDICT_FALSE(!decoder.Decode(chunk))) {
@@ -678,9 +1172,6 @@ absl::Status ArrayRecordReaderBase::ParallelReadRecordsInRange(
           if (ABSL_PREDICT_FALSE(!decoder.Close())) {
             return decoder.status();
           }
-          if (ABSL_PREDICT_FALSE(!chunk_reader.Close())) {
-            return chunk_reader.status();
-          }
         }
         return absl::OkStatus();
       });
@@ -697,6 +1188,14 @@ absl::Status ArrayRecordReaderBase::ParallelReadRecordsWithIndices(
   if (state_->chunk_offsets->empty()) {
     return absl::OkStatus();
   }
+  if (indices.size() == 1) {
+    std::string record;
+    absl::Status read_status = ReadRecordWithIndex(indices[0], record);
+    if (ABSL_PREDICT_FALSE(!read_status.ok())) {
+      return read_status;
+    }
+    return callback(0, record);
+  }
 
   struct IndexEntry {
     // Index of the chunk holding the record.
@@ -708,6 +1207,9 @@ absl::Status ArrayRecordReaderBase::ParallelReadRecordsWithIndices(
     uint64_t indices_index;
   };
 
+  if (ABSL_PREDICT_FALSE(state_->record_group_size == 0)) {
+    return InvalidArgumentError("record_group_size cannot be zero");
+  }
   // Group the requested records by chunk without allocating per-chunk state
   // for every chunk of the file: the cost is O(k log k) in the number of
   // requested records, not O(number of chunks in the file).
@@ -797,6 +1299,30 @@ absl::Status ArrayRecordReaderBase::ParallelReadRecordsWithIndices(
         const size_t buf_end = buf_refs[buf_idx + 1].buf_begin_cidx;
         const uint64_t first_chunk = chunk_refs[buf_begin].chunk_idx;
         const uint64_t last_chunk = chunk_refs[buf_end - 1].chunk_idx;
+        if (buf_end - buf_begin == 1 && state_->record_group_size == 1) {
+          const uint64_t chunk_start = (*state_->chunk_offsets)[first_chunk];
+          const uint64_t chunk_end = state_->ChunkEndOffset(first_chunk);
+          if (ABSL_PREDICT_FALSE(chunk_end <= chunk_start)) {
+            return InvalidArgumentError(
+                "Invalid chunk range [%d, %d) for chunk %d", chunk_start,
+                chunk_end, first_chunk);
+          }
+          std::string record;
+          absl::Status read_status = ReadSingleRecordChunk(
+              reader, chunk_start, chunk_end - chunk_start,
+              state_->options.verify_checksum(), record);
+          if (ABSL_PREDICT_FALSE(!read_status.ok())) {
+            return read_status;
+          }
+          for (size_t e = chunk_refs[buf_begin].chunk_begin_eidx;
+               e < chunk_refs[buf_begin + 1].chunk_begin_eidx; ++e) {
+            absl::Status s = callback(entries[e].indices_index, record);
+            if (ABSL_PREDICT_FALSE(!s.ok())) {
+              return s;
+            }
+          }
+          return absl::OkStatus();
+        }
         uint64_t buf_len = state_->ChunkEndOffset(last_chunk) -
                            (*state_->chunk_offsets)[first_chunk];
         AR_ENDO_JOB(
@@ -813,10 +1339,11 @@ absl::Status ArrayRecordReaderBase::ParallelReadRecordsWithIndices(
           const uint64_t chunk_idx = chunk_refs[k].chunk_idx;
           AR_ENDO_SCOPE("ChunkReader+ChunkDecoder");
           masked_reader.Seek((*state_->chunk_offsets)[chunk_idx]);
-          riegeli::DefaultChunkReader<> chunk_reader(&masked_reader);
           Chunk chunk;
-          if (ABSL_PREDICT_FALSE(!chunk_reader.ReadChunk(chunk))) {
-            return chunk_reader.status();
+          absl::Status chunk_status = ReadChunkFromReader(
+              masked_reader, chunk, state_->options.verify_checksum());
+          if (ABSL_PREDICT_FALSE(!chunk_status.ok())) {
+            return chunk_status;
           }
           ChunkDecoder decoder;
           if (ABSL_PREDICT_FALSE(!decoder.Decode(chunk))) {
@@ -839,13 +1366,329 @@ absl::Status ArrayRecordReaderBase::ParallelReadRecordsWithIndices(
           if (ABSL_PREDICT_FALSE(!decoder.Close())) {
             return decoder.status();
           }
-          if (ABSL_PREDICT_FALSE(!chunk_reader.Close())) {
-            return chunk_reader.status();
-          }
         }
         return absl::OkStatus();
       });
   return status;
+}
+
+absl::Status ArrayRecordReaderBase::ParallelReadRecordsWithIndices(
+    absl::Span<const uint64_t> indices,
+    absl::FunctionRef<absl::StatusOr<char*>(uint64_t, size_t)> alloc_dest)
+    const {
+  if (ABSL_PREDICT_FALSE(!ok())) {
+    return status();
+  }
+  if (indices.empty()) {
+    return absl::OkStatus();
+  }
+  if (indices.size() == 1) {
+    return ReadRecordWithIndex(indices[0],
+                               [&](size_t size) -> absl::StatusOr<char*> {
+                                 return alloc_dest(0, size);
+                               });
+  }
+
+  struct IndexEntry {
+    uint64_t chunk_idx;
+    uint64_t inner_record_index;
+    uint64_t indices_index;
+  };
+  std::vector<IndexEntry> entries;
+  entries.reserve(indices.size());
+  const uint64_t num_chunks = state_->chunk_offsets->size();
+  for (auto [indices_idx, record_idx] : Enumerate(indices)) {
+    if (ABSL_PREDICT_FALSE(record_idx >= state_->num_records)) {
+      return OutOfRangeError("index %d out of bound %d", record_idx,
+                             state_->num_records);
+    }
+    if (ABSL_PREDICT_FALSE(state_->record_group_size == 0)) {
+      return InvalidArgumentError("record_group_size cannot be zero");
+    }
+    const uint64_t chunk_idx = record_idx / state_->record_group_size;
+    if (ABSL_PREDICT_FALSE(chunk_idx >= num_chunks)) {
+      return OutOfRangeError("chunk_idx out of bounds");
+    }
+    const uint64_t local_idx =
+        record_idx - chunk_idx * state_->record_group_size;
+    entries.push_back({chunk_idx, local_idx, indices_idx});
+  }
+  std::stable_sort(entries.begin(), entries.end(),
+                   [](const IndexEntry& a, const IndexEntry& b) {
+                     return a.chunk_idx < b.chunk_idx;
+                   });
+  struct ChunkVarLenRef {
+    uint64_t chunk_idx;
+    size_t chunk_begin_eidx;
+  };
+  std::vector<ChunkVarLenRef> chunk_refs;
+  chunk_refs.reserve(entries.size() + 1);
+  for (size_t e = 0; e < entries.size(); ++e) {
+    if (chunk_refs.empty() ||
+        chunk_refs.back().chunk_idx != entries[e].chunk_idx) {
+      chunk_refs.push_back({entries[e].chunk_idx, e});
+    }
+  }
+  const size_t num_requested_chunks = chunk_refs.size();
+  chunk_refs.push_back({std::numeric_limits<uint64_t>::max(), entries.size()});
+
+  struct BufVarLenRef {
+    size_t buf_begin_cidx;
+  };
+  std::vector<BufVarLenRef> buf_refs;
+  buf_refs.reserve(num_requested_chunks + 1);
+  buf_refs.push_back({0});
+  uint64_t buf_start_offset = (*state_->chunk_offsets)[chunk_refs[0].chunk_idx];
+  uint64_t buf_end_offset = state_->ChunkEndOffset(chunk_refs[0].chunk_idx);
+  for (size_t k = 1; k < num_requested_chunks; ++k) {
+    const uint64_t i = chunk_refs[k].chunk_idx;
+    const uint64_t chunk_start = (*state_->chunk_offsets)[i];
+    const uint64_t chunk_end = state_->ChunkEndOffset(i);
+    if (chunk_end - buf_start_offset >
+            state_->options.readahead_buffer_size() ||
+        chunk_start - buf_end_offset > kMaxUnrequestedBytesInBuffer) {
+      buf_refs.push_back({k});
+      buf_start_offset = chunk_start;
+    }
+    buf_end_offset = chunk_end;
+  }
+  const size_t num_buffers = buf_refs.size();
+  buf_refs.push_back({num_requested_chunks});
+
+  return ParallelForWithStatus<1>(
+      Seq(num_buffers), state_->pool, [&](size_t buf_idx) -> absl::Status {
+        const size_t buf_begin = buf_refs[buf_idx].buf_begin_cidx;
+        const size_t buf_end = buf_refs[buf_idx + 1].buf_begin_cidx;
+        const uint64_t first_chunk = chunk_refs[buf_begin].chunk_idx;
+        const uint64_t last_chunk = chunk_refs[buf_end - 1].chunk_idx;
+        if (buf_end - buf_begin == 1 && state_->record_group_size == 1) {
+          const uint64_t chunk_start = (*state_->chunk_offsets)[first_chunk];
+          const uint64_t chunk_end = state_->ChunkEndOffset(first_chunk);
+          if (ABSL_PREDICT_FALSE(chunk_end <= chunk_start)) {
+            return InvalidArgumentError(
+                "Invalid chunk range [%d, %d) for chunk %d", chunk_start,
+                chunk_end, first_chunk);
+          }
+          const size_t first_e = chunk_refs[buf_begin].chunk_begin_eidx;
+          const size_t end_e = chunk_refs[buf_begin + 1].chunk_begin_eidx;
+          char* first_dest = nullptr;
+          size_t first_size = 0;
+          absl::Status read_status = ReadSingleRecordChunk(
+              get_backing_reader(), chunk_start, chunk_end - chunk_start,
+              state_->options.verify_checksum(),
+              absl::FunctionRef<absl::StatusOr<char*>(size_t)>(
+                  [&](size_t size) -> absl::StatusOr<char*> {
+                    absl::StatusOr<char*> dest =
+                        alloc_dest(entries[first_e].indices_index, size);
+                    if (dest.ok()) {
+                      first_dest = *dest;
+                      first_size = size;
+                    }
+                    return dest;
+                  }));
+          if (ABSL_PREDICT_FALSE(!read_status.ok())) {
+            return read_status;
+          }
+          for (size_t e = first_e + 1; e < end_e; ++e) {
+            absl::StatusOr<char*> dup_dest =
+                alloc_dest(entries[e].indices_index, first_size);
+            if (ABSL_PREDICT_FALSE(!dup_dest.ok())) {
+              return dup_dest.status();
+            }
+            if (first_size > 0) {
+              std::memcpy(*dup_dest, first_dest, first_size);
+            }
+          }
+          return absl::OkStatus();
+        }
+        uint64_t buf_len = state_->ChunkEndOffset(last_chunk) -
+                           (*state_->chunk_offsets)[first_chunk];
+        AR_ENDO_JOB(
+            "ArrayRecordReaderBase::ParallelReadRecordsWithIndices",
+            absl::StrCat("buffer_idx: ", buf_idx, " buffer_len: ", buf_len));
+        MaskedReader masked_reader(riegeli::kClosed);
+        {
+          AR_ENDO_SCOPE("MaskedReader");
+          // Hold `SharedRef` only while reading the buffer into `MaskedReader`,
+          // releasing it before decoding or invoking `alloc_dest`.
+          auto reader = get_backing_reader();
+          if (ABSL_PREDICT_FALSE(!reader->ok())) {
+            return reader->status().ok() ? absl::FailedPreconditionError(
+                                               "ArrayRecordReader is closed")
+                                         : reader->status();
+          }
+          masked_reader = MaskedReader(
+              reader->NewReader((*state_->chunk_offsets)[first_chunk], buf_len),
+              buf_len);
+        }
+        for (size_t k = buf_begin; k < buf_end; ++k) {
+          const uint64_t chunk_idx = chunk_refs[k].chunk_idx;
+          AR_ENDO_SCOPE("ChunkReader+ChunkDecoder");
+          masked_reader.Seek((*state_->chunk_offsets)[chunk_idx]);
+          Chunk chunk;
+          absl::Status chunk_status = ReadChunkFromReader(
+              masked_reader, chunk, state_->options.verify_checksum());
+          if (ABSL_PREDICT_FALSE(!chunk_status.ok())) {
+            return chunk_status;
+          }
+          ChunkDecoder decoder;
+          if (ABSL_PREDICT_FALSE(!decoder.Decode(chunk))) {
+            return decoder.status();
+          }
+          for (size_t e = chunk_refs[k].chunk_begin_eidx;
+               e < chunk_refs[k + 1].chunk_begin_eidx; ++e) {
+            const IndexEntry& entry = entries[e];
+            decoder.SetIndex(entry.inner_record_index);
+            absl::string_view record;
+            if (ABSL_PREDICT_FALSE(!decoder.ReadRecord(record))) {
+              return decoder.status();
+            }
+            absl::StatusOr<char*> dest =
+                alloc_dest(entry.indices_index, record.size());
+            if (ABSL_PREDICT_FALSE(!dest.ok())) {
+              return dest.status();
+            }
+            if (!record.empty()) {
+              std::memcpy(*dest, record.data(), record.size());
+            }
+          }
+          if (ABSL_PREDICT_FALSE(!decoder.Close())) {
+            return decoder.status();
+          }
+        }
+        return absl::OkStatus();
+      });
+}
+
+namespace {
+
+absl::Status ReadRecordFromDecoder(ChunkDecoder& decoder, absl::Cord& record) {
+  if (ABSL_PREDICT_FALSE(!decoder.ReadRecord(record))) {
+    return decoder.status();
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ReadRecordFromDecoder(ChunkDecoder& decoder, std::string& record) {
+  if (ABSL_PREDICT_FALSE(!decoder.ReadRecord(record))) {
+    return decoder.status();
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ReadRecordFromDecoder(
+    ChunkDecoder& decoder,
+    absl::FunctionRef<absl::StatusOr<char*>(size_t)> alloc_dest) {
+  absl::string_view record_view;
+  if (ABSL_PREDICT_FALSE(!decoder.ReadRecord(record_view))) {
+    return decoder.status();
+  }
+  absl::StatusOr<char*> dest = alloc_dest(record_view.size());
+  if (ABSL_PREDICT_FALSE(!dest.ok())) {
+    return dest.status();
+  }
+  if (!record_view.empty()) {
+    std::memcpy(*dest, record_view.data(), record_view.size());
+  }
+  return absl::OkStatus();
+}
+
+template <typename OutputT>
+absl::Status ReadRecordWithIndexImpl(
+    const ArrayRecordReaderBase& self,
+    TriStatePtr<riegeli::Reader>::SharedRef backing_reader,
+    uint64_t num_records, uint64_t record_group_size, uint64_t num_chunks,
+    bool verify_checksum, uint64_t record_index, OutputT&& record) {
+  if (ABSL_PREDICT_FALSE(record_index >= num_records)) {
+    return OutOfRangeError("index %d out of bound %d", record_index,
+                           num_records);
+  }
+  if (ABSL_PREDICT_FALSE(record_group_size == 0)) {
+    return InvalidArgumentError("record_group_size cannot be zero");
+  }
+  const uint64_t chunk_idx = record_index / record_group_size;
+  if (ABSL_PREDICT_FALSE(chunk_idx >= num_chunks)) {
+    return OutOfRangeError("chunk_idx %d out of bound %d", chunk_idx,
+                           num_chunks);
+  }
+  const uint64_t chunk_start = self.ChunkStartOffset(chunk_idx);
+  const uint64_t chunk_end = self.ChunkEndOffset(chunk_idx);
+  if (ABSL_PREDICT_FALSE(chunk_end <= chunk_start)) {
+    return InvalidArgumentError("Invalid chunk range [%d, %d) for chunk %d",
+                                chunk_start, chunk_end, chunk_idx);
+  }
+  if (ABSL_PREDICT_TRUE(record_group_size == 1)) {
+    return ReadSingleRecordChunk(std::move(backing_reader), chunk_start,
+                                 chunk_end - chunk_start, verify_checksum,
+                                 std::forward<OutputT>(record));
+  }
+  if (ABSL_PREDICT_FALSE(!backing_reader->ok())) {
+    return backing_reader->status().ok()
+               ? absl::FailedPreconditionError("ArrayRecordReader is closed")
+               : backing_reader->status();
+  }
+  ChunkDecoder decoder =
+      ReadChunk(*backing_reader, chunk_start, chunk_end - chunk_start,
+                /*chunk_length=*/nullptr, verify_checksum);
+  // Release `SharedRef` before decoding/allocating output buffers.
+  backing_reader = TriStatePtr<riegeli::Reader>::SharedRef(nullptr);
+  if (ABSL_PREDICT_FALSE(!decoder.ok())) {
+    return decoder.status();
+  }
+  const uint64_t local_idx = record_index - chunk_idx * record_group_size;
+  if (ABSL_PREDICT_FALSE(local_idx >= decoder.num_records())) {
+    return OutOfRangeError("local index %d out of bound %d", local_idx,
+                           decoder.num_records());
+  }
+  decoder.SetIndex(local_idx);
+  absl::Status read_status =
+      ReadRecordFromDecoder(decoder, std::forward<OutputT>(record));
+  if (ABSL_PREDICT_FALSE(!read_status.ok())) {
+    return read_status;
+  }
+  if (ABSL_PREDICT_FALSE(!decoder.Close())) {
+    return decoder.status();
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::Status ArrayRecordReaderBase::ReadRecordWithIndex(
+    uint64_t record_index, absl::Cord& record) const {
+  if (ABSL_PREDICT_FALSE(!ok())) {
+    return status();
+  }
+  return ReadRecordWithIndexImpl(*this, get_backing_reader(),
+                                 state_->num_records, state_->record_group_size,
+                                 state_->chunk_offsets->size(),
+                                 state_->options.verify_checksum(),
+                                 record_index, record);
+}
+
+absl::Status ArrayRecordReaderBase::ReadRecordWithIndex(
+    uint64_t record_index, std::string& record) const {
+  if (ABSL_PREDICT_FALSE(!ok())) {
+    return status();
+  }
+  return ReadRecordWithIndexImpl(*this, get_backing_reader(),
+                                 state_->num_records, state_->record_group_size,
+                                 state_->chunk_offsets->size(),
+                                 state_->options.verify_checksum(),
+                                 record_index, record);
+}
+
+absl::Status ArrayRecordReaderBase::ReadRecordWithIndex(
+    uint64_t record_index,
+    absl::FunctionRef<absl::StatusOr<char*>(size_t)> alloc_dest) const {
+  if (ABSL_PREDICT_FALSE(!ok())) {
+    return status();
+  }
+  return ReadRecordWithIndexImpl(*this, get_backing_reader(),
+                                 state_->num_records, state_->record_group_size,
+                                 state_->chunk_offsets->size(),
+                                 state_->options.verify_checksum(),
+                                 record_index, alloc_dest);
 }
 
 uint64_t ArrayRecordReaderBase::NumRecords() const {
@@ -887,6 +1730,10 @@ bool ArrayRecordReaderBase::ReadRecord(google::protobuf::MessageLite* record) {
 
 bool ArrayRecordReaderBase::ReadRecord(absl::string_view* record) {
   if (!ok() || state_->record_idx == state_->num_records) {
+    return false;
+  }
+  if (ABSL_PREDICT_FALSE(state_->record_group_size == 0)) {
+    Fail(InvalidArgumentError("record_group_size cannot be zero"));
     return false;
   }
   uint64_t chunk_idx = state_->record_idx / state_->record_group_size;
@@ -936,8 +1783,10 @@ bool ArrayRecordReaderBase::ReadAheadFromBuffer(uint64_t buffer_idx) {
     for (uint64_t chunk_idx = chunk_start; chunk_idx < chunk_end; ++chunk_idx) {
       uint64_t chunk_offset = (*state_->chunk_offsets)[chunk_idx];
       uint64_t chunk_end_offset = state_->ChunkEndOffset(chunk_idx);
-      decoders.push_back(
-          ReadChunk(*reader, chunk_offset, chunk_end_offset - chunk_offset));
+      decoders.push_back(ReadChunk(*reader, chunk_offset,
+                                   chunk_end_offset - chunk_offset,
+                                   /*chunk_length=*/nullptr,
+                                   state_->options.verify_checksum()));
     }
     state_->buffer_idx = buffer_idx;
     state_->current_decoders = std::move(decoders);
@@ -979,8 +1828,9 @@ bool ArrayRecordReaderBase::ReadAheadFromBuffer(uint64_t buffer_idx) {
     uint64_t buffer_len =
         state_->ChunkEndOffset(chunk_end - 1) - chunk_offsets[0];
 
+    const bool verify_checksum = state_->options.verify_checksum();
     auto task = [reader, decoder_promise, chunk_offsets, buffer_to_add,
-                 buffer_len]() mutable {
+                 buffer_len, verify_checksum]() mutable {
       AR_ENDO_JOB("ArrayRecordReaderBase::ReadAheadFromBuffer",
                   absl::StrCat("buffer_idx: ", buffer_to_add,
                                " buffer_len: ", buffer_len));
@@ -1009,10 +1859,11 @@ bool ArrayRecordReaderBase::ReadAheadFromBuffer(uint64_t buffer_idx) {
         AR_ENDO_SCOPE("ChunkReader+ChunkDecoder");
         for (auto local_chunk_idx : IndicesOf(chunk_offsets)) {
           masked_reader.Seek(chunk_offsets[local_chunk_idx]);
-          auto chunk_reader = riegeli::DefaultChunkReader<>(&masked_reader);
           Chunk chunk;
-          if (!chunk_reader.ReadChunk(chunk)) {
-            decoders[local_chunk_idx].Fail(chunk_reader.status());
+          absl::Status chunk_status =
+              ReadChunkFromReader(masked_reader, chunk, verify_checksum);
+          if (!chunk_status.ok()) {
+            decoders[local_chunk_idx].Fail(std::move(chunk_status));
             continue;
           }
           decoders[local_chunk_idx].Decode(chunk);

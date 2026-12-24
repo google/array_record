@@ -22,6 +22,7 @@ limitations under the License.
 
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
+#include "absl/strings/cord.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "cpp/common.h"
@@ -29,6 +30,7 @@ limitations under the License.
 #include "riegeli/base/object.h"
 #include "riegeli/base/status.h"
 #include "riegeli/base/types.h"
+#include "riegeli/bytes/pullable_reader.h"
 
 namespace array_record {
 
@@ -51,11 +53,31 @@ MaskedReader::MaskedReader(riegeli::Reader* src_reader, size_t length)
     return;
   }
   auto pos = src_reader->pos();
-  buffer_->resize(length);
-  if (!src_reader->Read(length, buffer_->data())) {
-    Fail(Annotate(src_reader->status(),
-                  "Could not read from the underlying reader"));
-    return;
+  if (dynamic_cast<riegeli::PullableReader*>(src_reader) != nullptr) {
+    // `PullableReader` subclasses (such as `riegeli::FileReaderBase` and custom
+    // Cord/Chain-backed readers) override `ReadBehindScratch(length, Cord&)` to
+    // issue a single direct read when `length >= buffer_size`, whereas
+    // `Read(length, char*)` loops `PullBehindScratch()` in `buffer_size`
+    // chunks.
+    absl::Cord cord;
+    if (!src_reader->Read(length, cord)) {
+      Fail(Annotate(src_reader->status(),
+                    "Could not read from the underlying reader"));
+      return;
+    }
+    absl::CopyCordToString(cord, buffer_.get());
+  } else {
+    // `BufferedReader` subclasses (such as `riegeli::GcsReader` and
+    // `riegeli::FdReader`) and `riegeli::tensorflow::FileReaderBase` bypass
+    // their internal buffer with a single direct read on `Read(length, char*)`
+    // when `length >= buffer_size`, whereas `Read(length, Cord&)` loops in
+    // `buffer_size` chunks.
+    buffer_->resize(length);
+    if (!src_reader->Read(length, buffer_->data())) {
+      Fail(Annotate(src_reader->status(),
+                    "Could not read from the underlying reader"));
+      return;
+    }
   }
   /*
    *           limit_pos
