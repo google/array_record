@@ -44,7 +44,7 @@ import pathlib
 import re
 import threading
 import typing
-from typing import Any, Callable, Iterator, List, Mapping, Protocol, Sequence, SupportsIndex, Tuple, TypeVar, Union
+from typing import Any, Callable, Iterator, List, Mapping, Optional, Protocol, Sequence, SupportsIndex, Tuple, TypeVar, Union
 
 from absl import flags
 from absl import logging
@@ -53,6 +53,7 @@ from etils import epath
 from . import array_record_module
 
 T = TypeVar("T")
+_ARRAY_RECORD_READER_TYPE = array_record_module.ArrayRecordReader
 
 
 @typing.runtime_checkable
@@ -175,6 +176,15 @@ def _is_gcs_path(path: epath.PathLike) -> bool:
   return os.fspath(path).startswith("gs://")
 
 
+def _has_nonzero_readahead(reader_options_string: str) -> bool:
+  """Returns True if reader options override readahead_buffer_size to >0."""
+  for opt in reader_options_string.split(","):
+    if opt.startswith("readahead_buffer_size:"):
+      if opt.split(":", 1)[1].strip() != "0":
+        return True
+  return False
+
+
 def _get_read_instructions(
     paths: Sequence[PathLikeOrFileInstruction],
     readers: list[Any] | None = None,
@@ -234,7 +244,13 @@ def _get_read_instructions(
 
 def _create_reader(filename: epath.PathLike, additional_reader_options: str):
   """Returns an ArrayRecordReader for the given filename."""
-  reader_options = f"readahead_buffer_size:0,{additional_reader_options}"
+  if any(
+      opt.strip().startswith("readahead_buffer_size:")
+      for opt in additional_reader_options.split(",")
+  ):
+    reader_options = additional_reader_options
+  else:
+    reader_options = f"readahead_buffer_size:0,{additional_reader_options}"
   reader = array_record_module.ArrayRecordReader(
       filename,
       options=reader_options,
@@ -334,6 +350,9 @@ class ArrayRecordDataSource:
     # With --grain_reuse_gcs_readers, readers for gs:// paths are opened while
     # counting records and kept. Other readers are opened on first read.
     self._readers: List[Any] = [None] * len(paths)
+    self._executor: Optional[futures.ThreadPoolExecutor] = None
+    self._executor_num_workers: int = 0
+    self._executor_lock = threading.Lock()
     try:
       self._read_instructions = _get_read_instructions(
           paths,
@@ -367,21 +386,51 @@ class ArrayRecordDataSource:
     logging.debug("__exit__ for ArrayRecordDataSource is called.")
     self._close_readers()
 
+  def _get_executor(self, num_workers: int) -> futures.ThreadPoolExecutor:
+    """Returns a lazily-created persistent ThreadPoolExecutor."""
+    with self._executor_lock:
+      if (
+          self._executor is not None
+          and self._executor_num_workers >= num_workers
+      ):
+        return self._executor
+      old_executor = self._executor
+      self._executor = futures.ThreadPoolExecutor(max_workers=num_workers)
+      self._executor_num_workers = num_workers
+      executor = self._executor
+    if old_executor is not None:
+      old_executor.shutdown(wait=False)
+    return executor
+
+  def _shutdown_executor(self) -> None:
+    """Shuts down the persistent executor if one was created."""
+    with self._executor_lock:
+      executor = self._executor
+      self._executor = None
+      self._executor_num_workers = 0
+    if executor is not None:
+      executor.shutdown(wait=True)
+
   def _close_readers(self) -> None:
     """Closes every open reader, then raises the first close error if any."""
     errors = []
-    # Clears the list in place. Other references to it, such as the traceback
-    # of a failed __init__, would otherwise keep the readers alive, and a GCS
-    # reader holds its file descriptors until it's garbage-collected.
-    for idx, reader in enumerate(self._readers):
-      if reader is None:
-        continue
-      self._readers[idx] = None
-      try:
-        reader.close()
-      except Exception as e:  # pylint: disable=broad-exception-caught
-        errors.append(e)
-    reader = None  # The raised error's traceback keeps this frame.
+    # Shut down the executor first so any in-flight `open_futures` or reads
+    # finish before we sweep and close `self._readers`.
+    try:
+      self._shutdown_executor()
+    finally:
+      # Clears the list in place. Other references to it, such as the traceback
+      # of a failed __init__, would otherwise keep the readers alive, and a GCS
+      # reader holds its file descriptors until it's garbage-collected.
+      for idx, reader in enumerate(self._readers):
+        if reader is None:
+          continue
+        self._readers[idx] = None
+        try:
+          reader.close()
+        except Exception as e:  # pylint: disable=broad-exception-caught
+          errors.append(e)
+      reader = None  # The raised error's traceback keeps this frame.
     if errors:
       raise errors[0]
 
@@ -438,19 +487,82 @@ class ArrayRecordDataSource:
   def __getitem__(self, record_key: SupportsIndex) -> bytes:
     reader_idx, position = self._reader_idx_and_position(record_key)
     self._ensure_reader_exists(reader_idx)
-    if hasattr(self._readers[reader_idx], "read"):
-      return self._readers[reader_idx].read([position])[0]
-    return self._readers[reader_idx][position]
+    reader = self._readers[reader_idx]
+    if isinstance(reader, _ARRAY_RECORD_READER_TYPE):
+      return reader[position]
+    if hasattr(reader, "read"):
+      return reader.read([position])[0]
+    return reader[position]
 
   def __getitems__(
       self, record_keys: Sequence[SupportsIndex]
   ) -> Sequence[bytes]:
+    if not record_keys:
+      return []
+
+    positions_and_indices = self._split_keys_per_reader(record_keys)
+    num_threads = _get_flag_value(_GRAIN_NUM_THREADS_FETCHING_RECORDS)
+    if num_threads < 1:
+      raise ValueError("num_workers must be >=1 for parallelism.")
+
+    # Ensure all referenced readers are open (in parallel on cold batches).
+    unopened = [
+        ridx for ridx in positions_and_indices if self._readers[ridx] is None
+    ]
+    if len(unopened) == 1:
+      self._ensure_reader_exists(unopened[0])
+    elif len(unopened) > 1:
+      executor = self._get_executor(num_threads)
+      open_futures = [
+          executor.submit(self._ensure_reader_exists, ridx) for ridx in unopened
+      ]
+      for completed in futures.as_completed(open_futures):
+        if completed.exception():
+          for remaining in open_futures:
+            remaining.cancel()
+          raise completed.exception()  # pyrefly: ignore[bad-raise]
+
+    # Fast flat path for `group_size:1` ArrayRecordReader when readahead
+    # coalescing is disabled (the default `readahead_buffer_size:0`): dispatch
+    # each unique record directly on the persistent executor so there are no
+    # per-shard stragglers, no per-batch thread creation overhead, and no nested
+    # C++ threadpool contention. When a non-zero `readahead_buffer_size` is
+    # configured (e.g. for GCS range coalescing), keep `reader.read(positions)`
+    # so C++ `ParallelReadRecordsWithIndices` coalesces nearby chunks.
+    if not _has_nonzero_readahead(self._reader_options_string) and all(
+        isinstance(self._readers[ridx], _ARRAY_RECORD_READER_TYPE)
+        and self._readers[ridx].record_group_size() == 1
+        for ridx in positions_and_indices
+    ):
+      if len(record_keys) == 1:
+        ridx, pos_list = next(iter(positions_and_indices.items()))
+        return [self._readers[ridx][pos_list[0][0]]]
+      unique_tasks = {}
+      for ridx, pos_list in positions_and_indices.items():
+        for pos, out_idx in pos_list:
+          unique_tasks.setdefault((ridx, pos), []).append(out_idx)
+      executor = self._get_executor(num_threads)
+      sorted_records = [b""] * len(record_keys)
+      indexed_futures = [
+          (out_indices, executor.submit(self._readers[ridx].__getitem__, pos))
+          for (ridx, pos), out_indices in unique_tasks.items()
+      ]
+      all_futures = [f for _, f in indexed_futures]
+      for completed in futures.as_completed(all_futures):
+        if completed.exception():
+          for remaining in all_futures:
+            remaining.cancel()
+          raise completed.exception()  # pyrefly: ignore[bad-raise]
+      for out_indices, future in indexed_futures:
+        record = future.result()
+        for out_idx in out_indices:
+          sorted_records[out_idx] = record
+      return sorted_records
 
     def read_records(
         reader_idx: int, reader_positions_and_indices: Sequence[Tuple[int, int]]
     ) -> Sequence[Tuple[Any, int]]:
       """Reads records using the given reader keeping track of the indices."""
-      # Initialize readers lazily when we need to read from them.
       self._ensure_reader_exists(reader_idx)
       positions, indices = list(zip(*reader_positions_and_indices))
       if hasattr(self._readers[reader_idx], "read"):
@@ -459,29 +571,26 @@ class ArrayRecordDataSource:
         records = [self._readers[reader_idx][p] for p in positions]
       return list(zip(records, indices))
 
-    positions_and_indices = self._split_keys_per_reader(record_keys)
-    num_threads = _get_flag_value(_GRAIN_NUM_THREADS_FETCHING_RECORDS)
-    num_workers = min(len(positions_and_indices), num_threads)
-    list_of_kwargs_to_read_records = []
-    for (
-        reader_idx,
-        reader_positions_and_indices,
-    ) in positions_and_indices.items():
-      list_of_kwargs_to_read_records.append({
-          "reader_idx": reader_idx,
-          "reader_positions_and_indices": reader_positions_and_indices,
-      })
-    records_with_indices: Sequence[Sequence[Tuple[Any, int]]] = (
-        _run_in_parallel(
-            function=read_records,
-            list_of_kwargs_to_function=list_of_kwargs_to_read_records,
-            num_workers=num_workers,
+    executor = self._get_executor(num_threads)
+    thread_futures = [
+        executor.submit(
+            read_records,
+            reader_idx=reader_idx,
+            reader_positions_and_indices=reader_positions_and_indices,
         )
-    )
+        for reader_idx, reader_positions_and_indices in (
+            positions_and_indices.items()
+        )
+    ]
+    for completed_future in futures.as_completed(thread_futures):
+      if completed_future.exception():
+        for remaining_future in thread_futures:
+          remaining_future.cancel()
+        raise completed_future.exception()  # pyrefly: ignore[bad-raise]
 
     sorted_records = [b""] * len(record_keys)
-    for single_reader_records_with_indices in records_with_indices:
-      for record, index in single_reader_records_with_indices:
+    for future in thread_futures:
+      for record, index in future.result():
         sorted_records[index] = record
     return sorted_records
 
@@ -490,6 +599,9 @@ class ArrayRecordDataSource:
     state = self.__dict__.copy()
     del state["_readers"]
     del state["_reader_locks"]
+    state.pop("_executor", None)
+    state.pop("_executor_num_workers", None)
+    state.pop("_executor_lock", None)
     return state
 
   def __setstate__(self, state):
@@ -499,6 +611,9 @@ class ArrayRecordDataSource:
     # need to re-open the same files as before pickling.
     self._readers = [None] * len(self._read_instructions)
     self._reader_locks = [threading.Lock() for _ in self._read_instructions]
+    self._executor = None
+    self._executor_num_workers = 0
+    self._executor_lock = threading.Lock()
 
   def __repr__(self) -> str:
     """Storing a hash of paths since paths can be a very long list."""

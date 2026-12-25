@@ -18,17 +18,22 @@ limitations under the License.
 #include <unistd.h>
 
 #include <cstdlib>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "cpp/array_record_reader.h"
 #include "cpp/array_record_writer.h"
 #include "cpp/thread_pool.h"
@@ -186,6 +191,147 @@ void CheckUsableInThisProcess(
   if (gcs_reader != nullptr) gcs_reader->CheckUsableInThisProcess();
 }
 
+// Synchronizes concurrent Python reads and `close()` around an
+// `ArrayRecordReaderBase`. Because `riegeli::Object`'s status state is
+// non-atomic, `Close()` must not overlap with any thread reading `ok()`,
+// `status()`, `NumRecords()`, etc., while `Close()` must still release the GIL
+// while waiting for in-flight reads to finish (since those reads briefly
+// re-acquire the GIL to allocate `PyBytes`).
+class PyArrayRecordReader {
+ public:
+  explicit PyArrayRecordReader(
+      std::unique_ptr<array_record::ArrayRecordReaderBase> reader)
+      : reader_(std::move(reader)) {}
+
+  PyArrayRecordReader(const PyArrayRecordReader&) = delete;
+  PyArrayRecordReader& operator=(const PyArrayRecordReader&) = delete;
+
+  class OpGuard {
+   public:
+    OpGuard(PyArrayRecordReader* parent, bool active)
+        : parent_(parent), active_(active) {}
+    OpGuard(const OpGuard&) = delete;
+    OpGuard& operator=(const OpGuard&) = delete;
+    OpGuard(OpGuard&& other) noexcept
+        : parent_(other.parent_), active_(other.active_) {
+      other.active_ = false;
+    }
+    ~OpGuard() {
+      if (active_) {
+        absl::MutexLock lock(&parent_->mu_);
+        --parent_->active_ops_;
+      }
+    }
+
+    bool active() const { return active_; }
+
+   private:
+    PyArrayRecordReader* parent_;
+    bool active_;
+  };
+
+  OpGuard TryBeginOp() {
+    absl::MutexLock lock(&mu_);
+    if (closing_) {
+      return OpGuard(this, false);
+    }
+    ++active_ops_;
+    return OpGuard(this, true);
+  }
+
+  array_record::ArrayRecordReaderBase& reader() { return *reader_; }
+  const array_record::ArrayRecordReaderBase& reader() const { return *reader_; }
+
+  void CheckUsableInThisProcess() const { ::CheckUsableInThisProcess(*reader_); }
+
+  void Close() {
+    absl::Status close_status;
+    {
+      py::gil_scoped_release scoped_release;
+      bool do_close = false;
+      {
+        absl::MutexLock lock(&mu_);
+        if (!closing_) {
+          closing_ = true;
+          do_close = true;
+          mu_.Await(absl::Condition(
+              +[](int32_t* n) { return *n == 0; }, &active_ops_));
+        } else {
+          mu_.Await(absl::Condition(&closed_));
+          close_status = close_status_;
+        }
+      }
+      if (do_close) {
+        const bool ok = reader_->Close();
+        close_status = ok ? absl::OkStatus() : reader_->status();
+        absl::MutexLock lock(&mu_);
+        close_status_ = close_status;
+        closed_ = true;
+      }
+    }
+    if (!close_status.ok()) {
+      throw std::runtime_error(std::string(close_status.message()));
+    }
+  }
+
+ private:
+  std::unique_ptr<array_record::ArrayRecordReaderBase> reader_;
+  mutable absl::Mutex mu_;
+  bool closing_ ABSL_GUARDED_BY(mu_) = false;
+  bool closed_ ABSL_GUARDED_BY(mu_) = false;
+  int32_t active_ops_ ABSL_GUARDED_BY(mu_) = 0;
+  absl::Status close_status_ ABSL_GUARDED_BY(mu_);
+};
+
+// Allocates a `PyBytesObject` of `size` bytes while briefly acquiring the GIL,
+// returning its writable data pointer for off-GIL decompression/copy.
+absl::StatusOr<char*> AllocPyBytesBuffer(PyObject*& py_obj, size_t size) {
+  py::gil_scoped_acquire acquire;
+  if (size > static_cast<size_t>(std::numeric_limits<Py_ssize_t>::max())) {
+    return absl::ResourceExhaustedError("Record too large for Python bytes");
+  }
+  py_obj = PyBytes_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(size));
+  if (py_obj == nullptr) {
+    PyErr_Clear();
+    return absl::ResourceExhaustedError("Failed to allocate Python bytes");
+  }
+  return PyBytes_AS_STRING(py_obj);
+}
+
+// Reads a single record at `index` directly into a newly allocated `py::bytes`
+// object, keeping the GIL released throughout I/O and decompression.
+py::bytes ReadRecordToPyBytes(PyArrayRecordReader& self, uint64_t index,
+                              bool out_of_range_as_index_err) {
+  PyObject* py_obj = nullptr;
+  absl::Status status;
+  {
+    py::gil_scoped_release scoped_release;
+    auto guard = self.TryBeginOp();
+    if (!guard.active()) {
+      status = absl::FailedPreconditionError("Object closed");
+    } else {
+      status = self.reader().ReadRecordWithIndex(
+          index, [&](size_t size) -> absl::StatusOr<char*> {
+            return AllocPyBytesBuffer(py_obj, size);
+          });
+    }
+  }
+  if (!status.ok()) {
+    Py_XDECREF(py_obj);
+    if (out_of_range_as_index_err && absl::IsOutOfRange(status)) {
+      throw std::out_of_range(std::string(status.message()));
+    }
+    throw std::runtime_error(std::string(status.message()));
+  }
+  if (py_obj == nullptr) {
+    py_obj = PyBytes_FromStringAndSize("", 0);
+    if (py_obj == nullptr) {
+      throw py::error_already_set();
+    }
+  }
+  return py::reinterpret_steal<py::bytes>(py_obj);
+}
+
 }  // namespace
 
 PYBIND11_MODULE(array_record_module, m) {
@@ -228,9 +374,9 @@ PYBIND11_MODULE(array_record_module, m) {
           throw std::runtime_error(std::string(writer.status().message()));
         }
       });
-  py::class_<ArrayRecordReaderBase>(m, "ArrayRecordReader")
+  py::class_<PyArrayRecordReader>(m, "ArrayRecordReader")
       .def(py::init([](const std::string& path, const std::string& options,
-                       const py::kwargs& kwargs) -> ArrayRecordReaderBase* {
+                       const py::kwargs& kwargs) -> PyArrayRecordReader* {
              auto status_or_option =
                  ArrayRecordReaderBase::Options::FromString(options);
              if (!status_or_option.ok()) {
@@ -247,12 +393,13 @@ PYBIND11_MODULE(array_record_module, m) {
              }
              // Release the GIL because IO is time consuming.
              py::gil_scoped_release scoped_release;
+             std::unique_ptr<ArrayRecordReaderBase> base_reader;
              if (absl::StartsWith(path, "gs://")) {
                const SharedGrpcClient* grpc_client =
                    UseGrpcTransport() ? &GetSharedGrpcClient() : nullptr;
                // The first request also gets the object size. It reads at
                // least the postscript, which Initialize() reads from it.
-               return new GcsArrayRecordReader(
+               base_reader = std::make_unique<GcsArrayRecordReader>(
                    grpc_client == nullptr
                        ? std::nullopt
                        : std::optional<pid_t>(grpc_client->pid),
@@ -265,12 +412,13 @@ PYBIND11_MODULE(array_record_module, m) {
                    status_or_option.value(),
                    array_record::ArrayRecordGlobalPool());
              } else {
-               return new array_record::ArrayRecordReader(
+               base_reader.reset(new array_record::ArrayRecordReader(
                    riegeli::Maker<riegeli::FdReader>(
                        path, std::move(file_reader_options)),
                    status_or_option.value(),
-                   array_record::ArrayRecordGlobalPool());
+                   array_record::ArrayRecordGlobalPool()));
              }
+             return new PyArrayRecordReader(std::move(base_reader));
            }),
            py::arg("path"), py::arg("options") = "", R"(
            ArrayRecordReader for fast sequential or random access.
@@ -290,7 +438,8 @@ PYBIND11_MODULE(array_record_module, m) {
              "readahead_buffer_size" ":" readahead_buffer_size |
              "max_parallelism" ":" max_parallelism |
              "index_storage_option" ":" index_storage_option |
-             "footer_prefetch_bytes" ":" footer_prefetch_bytes
+             "footer_prefetch_bytes" ":" footer_prefetch_bytes |
+             "verify_checksum" ":" verify_checksum
            readahead_buffer_size ::= non-negative integer expressed as real with
              optional suffix [BkKMGTPE]. (Default 16MB). Set to 0 optimizes
              random access performance.
@@ -306,6 +455,10 @@ PYBIND11_MODULE(array_record_module, m) {
              Values > 0 are only supported with
              `index_storage_option:in_memory`. The first read still covers
              the 64KB postscript with smaller values.
+           verify_checksum ::= `true` or `false`. Defaults to `true`. When
+             `false`, skips chunk payload data-hash verification across all
+             read methods (chunk header hashes and postscript/footer checksums
+             are always verified).
 
            The default option is optimized for sequential access. To optimize
            the random access performance, set the options to
@@ -335,89 +488,179 @@ PYBIND11_MODULE(array_record_module, m) {
              reader opened before the fork. Start workers with the "spawn" or
              "forkserver" method instead.
            )")
-      .def("ok", &ArrayRecordReaderBase::ok)
-      .def("close",
-           [](ArrayRecordReaderBase& reader) {
-             if (!reader.Close()) {
-               throw std::runtime_error(std::string(reader.status().message()));
-             }
+      .def("ok",
+           [](PyArrayRecordReader& self) {
+             auto guard = self.TryBeginOp();
+             return guard.active() && self.reader().ok();
            })
-      .def("is_open", &ArrayRecordReaderBase::is_open)
-      .def("num_records", &ArrayRecordReaderBase::NumRecords)
-      .def("record_index", &ArrayRecordReaderBase::RecordIndex)
-      .def("writer_options_string", &ArrayRecordReaderBase::WriterOptionsString)
+      .def("close", [](PyArrayRecordReader& self) { self.Close(); })
+      .def("is_open",
+           [](PyArrayRecordReader& self) {
+             auto guard = self.TryBeginOp();
+             return guard.active() && self.reader().is_open();
+           })
+      .def("num_records",
+           [](PyArrayRecordReader& self) {
+             auto guard = self.TryBeginOp();
+             return guard.active() ? self.reader().NumRecords() : uint64_t{0};
+           })
+      .def("record_group_size",
+           [](PyArrayRecordReader& self) {
+             auto guard = self.TryBeginOp();
+             return guard.active() ? self.reader().RecordGroupSize()
+                                   : uint64_t{0};
+           })
+      .def("__len__",
+           [](PyArrayRecordReader& self) {
+             auto guard = self.TryBeginOp();
+             return guard.active() ? self.reader().NumRecords() : uint64_t{0};
+           })
+      .def("__getitem__",
+           [](PyArrayRecordReader& self, int64_t index) {
+             self.CheckUsableInThisProcess();
+             if (index < 0) {
+               auto guard = self.TryBeginOp();
+               const uint64_t num_records =
+                   guard.active() ? self.reader().NumRecords() : uint64_t{0};
+               throw std::out_of_range(
+                   absl::StrFormat("Index %d is out of range of [0, %d)", index,
+                                   num_records));
+             }
+             return ReadRecordToPyBytes(self, static_cast<uint64_t>(index),
+                                        /*out_of_range_as_index_err=*/true);
+           })
+      .def("record_index",
+           [](PyArrayRecordReader& self) {
+             auto guard = self.TryBeginOp();
+             return guard.active() ? self.reader().RecordIndex() : uint64_t{0};
+           })
+      .def("writer_options_string",
+           [](const PyArrayRecordReader& self) {
+             return self.reader().WriterOptionsString();
+           })
       .def("seek",
-           [](ArrayRecordReaderBase& reader, int64_t record_index) {
-             CheckUsableInThisProcess(reader);
-             if (!reader.SeekRecord(record_index)) {
-               throw std::runtime_error(std::string(reader.status().message()));
+           [](PyArrayRecordReader& self, int64_t record_index) {
+             self.CheckUsableInThisProcess();
+             auto guard = self.TryBeginOp();
+             if (!guard.active()) {
+               throw std::runtime_error("Object closed");
+             }
+             if (!self.reader().SeekRecord(record_index)) {
+               throw std::runtime_error(
+                   std::string(self.reader().status().message()));
              }
            })
       // See write() for why this returns py::bytes.
       .def("read",
-           [](ArrayRecordReaderBase& reader) {
-             CheckUsableInThisProcess(reader);
+           [](PyArrayRecordReader& self) {
+             self.CheckUsableInThisProcess();
+             auto guard = self.TryBeginOp();
+             if (!guard.active()) {
+               throw std::runtime_error("Object closed");
+             }
              absl::string_view string_view;
-             if (!reader.ReadRecord(&string_view)) {
-               if (reader.ok()) {
-                 throw std::out_of_range(absl::StrFormat(
-                     "Out of range of num_records: %d", reader.NumRecords()));
+             if (!self.reader().ReadRecord(&string_view)) {
+               if (self.reader().ok()) {
+                 throw std::out_of_range(
+                     absl::StrFormat("Out of range of num_records: %d",
+                                     self.reader().NumRecords()));
                }
-               throw std::runtime_error(std::string(reader.status().message()));
+               throw std::runtime_error(
+                   std::string(self.reader().status().message()));
              }
              return py::bytes(string_view);
            })
       .def("read",
-           [](ArrayRecordReaderBase& reader, std::vector<uint64_t> indices) {
-             CheckUsableInThisProcess(reader);
-             std::vector<std::string> staging(indices.size());
-             py::list output(indices.size());
+           [](PyArrayRecordReader& self, std::vector<uint64_t> indices) {
+             self.CheckUsableInThisProcess();
+             if (indices.size() == 1) {
+               py::bytes py_record = ReadRecordToPyBytes(
+                   self, indices[0], /*out_of_range_as_index_err=*/false);
+               py::list output(1);
+               PyList_SET_ITEM(output.ptr(), 0, py_record.release().ptr());
+               return output;
+             }
+             if (indices.empty()) {
+               auto guard = self.TryBeginOp();
+               if (!guard.active()) {
+                 throw std::runtime_error("Object closed");
+               }
+               if (!self.reader().ok()) {
+                 throw std::runtime_error(
+                     std::string(self.reader().status().message()));
+               }
+               return py::list(0);
+             }
+             std::vector<PyObject*> py_objs(indices.size(), nullptr);
+             absl::Status status;
              {
                py::gil_scoped_release scoped_release;
-               auto status = reader.ParallelReadRecordsWithIndices(
-                   indices,
-                   [&](uint64_t indices_index,
-                       absl::string_view record_data) -> absl::Status {
-                     staging[indices_index] = record_data;
-                     return absl::OkStatus();
-                   });
-               if (!status.ok()) {
-                 throw std::runtime_error(std::string(status.message()));
+               auto guard = self.TryBeginOp();
+               if (!guard.active()) {
+                 status = absl::FailedPreconditionError("Object closed");
+               } else {
+                 status = self.reader().ParallelReadRecordsWithIndices(
+                     indices,
+                     [&](uint64_t indices_index,
+                         size_t size) -> absl::StatusOr<char*> {
+                       return AllocPyBytesBuffer(py_objs[indices_index], size);
+                     });
                }
              }
-             // TODO(fchern): Can we write the data directly to the output
-             // list in our Parallel loop?
-             ssize_t index = 0;
-             for (const auto& record : staging) {
-               auto py_record = py::bytes(record);
-               PyList_SET_ITEM(output.ptr(), index++,
-                               py_record.release().ptr());
+             if (!status.ok()) {
+               for (PyObject* obj : py_objs) {
+                 Py_XDECREF(obj);
+               }
+               throw std::runtime_error(std::string(status.message()));
+             }
+             py::list output(indices.size());
+             for (size_t i = 0; i < py_objs.size(); ++i) {
+               PyObject* obj = py_objs[i];
+               if (obj == nullptr) {
+                 obj = PyBytes_FromStringAndSize("", 0);
+                 if (obj == nullptr) {
+                   for (size_t j = i + 1; j < py_objs.size(); ++j) {
+                     Py_XDECREF(py_objs[j]);
+                   }
+                   throw py::error_already_set();
+                 }
+               }
+               PyList_SET_ITEM(output.ptr(), static_cast<Py_ssize_t>(i), obj);
              }
              return output;
            })
       .def("read",
-           [](ArrayRecordReaderBase& reader, int32_t begin, int32_t end) {
-             CheckUsableInThisProcess(reader);
+           [](PyArrayRecordReader& self, int32_t begin, int32_t end) {
+             self.CheckUsableInThisProcess();
+             auto guard = self.TryBeginOp();
+             if (!guard.active()) {
+               throw std::runtime_error("Object closed");
+             }
+             if (!self.reader().ok()) {
+               throw std::runtime_error(
+                   std::string(self.reader().status().message()));
+             }
              int32_t range_begin = begin, range_end = end;
+             const uint64_t num_records = self.reader().NumRecords();
              if (range_begin < 0) {
-               range_begin = reader.NumRecords() + range_begin;
+               range_begin = num_records + range_begin;
              }
              if (range_end < 0) {
-               range_end = reader.NumRecords() + range_end;
+               range_end = num_records + range_end;
              }
-             if (range_begin > reader.NumRecords() || range_begin < 0 ||
-                 range_end > reader.NumRecords() || range_end < 0 ||
+             if (range_begin > num_records || range_begin < 0 ||
+                 range_end > num_records || range_end < 0 ||
                  range_end <= range_begin) {
                throw std::out_of_range(
                    absl::StrFormat("[%d, %d) is of range of [0, %d)", begin,
-                                   end, reader.NumRecords()));
+                                   end, num_records));
              }
              int32_t num_to_read = range_end - range_begin;
              std::vector<std::string> staging(num_to_read);
              py::list output(num_to_read);
              {
                py::gil_scoped_release scoped_release;
-               auto status = reader.ParallelReadRecordsInRange(
+               auto status = self.reader().ParallelReadRecordsInRange(
                    range_begin, range_end,
                    [&](uint64_t index,
                        absl::string_view record_data) -> absl::Status {
@@ -438,13 +681,22 @@ PYBIND11_MODULE(array_record_module, m) {
              }
              return output;
            })
-      .def("read_all", [](ArrayRecordReaderBase& reader) {
-        CheckUsableInThisProcess(reader);
-        std::vector<std::string> staging(reader.NumRecords());
-        py::list output(reader.NumRecords());
+      .def("read_all", [](PyArrayRecordReader& self) {
+        self.CheckUsableInThisProcess();
+        auto guard = self.TryBeginOp();
+        if (!guard.active()) {
+          throw std::runtime_error("Object closed");
+        }
+        if (!self.reader().ok()) {
+          throw std::runtime_error(
+              std::string(self.reader().status().message()));
+        }
+        const uint64_t num_records = self.reader().NumRecords();
+        std::vector<std::string> staging(num_records);
+        py::list output(num_records);
         {
           py::gil_scoped_release scoped_release;
-          auto status = reader.ParallelReadRecords(
+          auto status = self.reader().ParallelReadRecords(
               [&](uint64_t index,
                   absl::string_view record_data) -> absl::Status {
                 staging[index] = record_data;
