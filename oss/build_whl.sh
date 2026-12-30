@@ -112,7 +112,9 @@ function main() {
   $PYTHON_BIN oss/test_bcr_presubmit.py
   # TF does not have a Python 3.14 wheel yet.
   if (( "${PYTHON_MINOR_VERSION}" < 14 )); then
-    $PYTHON_BIN -m pip install jax "tensorflow>=2.20.0" grain --only-binary :all:
+    # Pin numpy<2.6 until TensorFlow supports numpy 2.6 where np.issubdtype is
+    # a C builtin and fails tf_export's setattr on import.
+    $PYTHON_BIN -m pip install jax "tensorflow>=2.20.0" "numpy<2.6" grain --only-binary :all:
     $PYTHON_BIN -m pip install --force-reinstall --no-deps "${WHEEL_FILE}"
     $PYTHON_BIN oss/test_import_tensorflow.py
     $PYTHON_BIN oss/test_import_grain.py
