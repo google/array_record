@@ -950,7 +950,9 @@ bool ArrayRecordReaderBase::ReadAheadFromBuffer(uint64_t buffer_idx) {
   }
 
   // Used for running one extra task in this thread.
-  std::function<void()> current_task = []{};
+  // Avoid naming this `current_task`, which collides with the macOS SDK's
+  // `#define current_task() mach_task_self()` macro in <mach/mach_init.h>.
+  std::function<void()> current_buffer_task = []{};
 
   while (state_->future_decoders.size() < max_parallelism) {
     uint64_t buffer_to_add = buffer_idx + state_->future_decoders.size();
@@ -1021,12 +1023,12 @@ bool ArrayRecordReaderBase::ReadAheadFromBuffer(uint64_t buffer_idx) {
       decoder_promise->set_value(std::move(decoders));
     };
     if (buffer_to_add == buffer_idx) {
-      current_task = task;
+      current_buffer_task = task;
     } else {
       state_->pool->Schedule(task);
     }
   }
-  current_task();
+  current_buffer_task();
   if (state_->future_decoders.front().first != buffer_idx) {
     Fail(InternalError(
         "state_->future_decoders.front().first %d should match buffer_idx %d",

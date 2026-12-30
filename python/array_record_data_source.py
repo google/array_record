@@ -52,6 +52,8 @@ from etils import epath
 
 from . import array_record_module
 
+_PathLike = epath.PathLike
+
 T = TypeVar("T")
 
 
@@ -69,7 +71,7 @@ class FileInstruction(Protocol):
   examples_in_shard: int
 
 
-PathLikeOrFileInstruction = Union[epath.PathLike, FileInstruction]
+PathLikeOrFileInstruction = Union[_PathLike, FileInstruction]
 ArrayRecordDataSourcePaths = Union[
     PathLikeOrFileInstruction, Sequence[PathLikeOrFileInstruction]
 ]
@@ -171,7 +173,7 @@ class _ReadInstruction:
     object.__setattr__(self, "num_records", self.end - self.start)
 
 
-def _is_gcs_path(path: epath.PathLike) -> bool:
+def _is_gcs_path(path: _PathLike) -> bool:
   return os.fspath(path).startswith("gs://")
 
 
@@ -232,7 +234,7 @@ def _get_read_instructions(
   )
 
 
-def _create_reader(filename: epath.PathLike, additional_reader_options: str):
+def _create_reader(filename: _PathLike, additional_reader_options: str):
   """Returns an ArrayRecordReader for the given filename."""
   reader_options = f"readahead_buffer_size:0,{additional_reader_options}"
   reader = array_record_module.ArrayRecordReader(
@@ -247,7 +249,7 @@ def _create_reader(filename: epath.PathLike, additional_reader_options: str):
 
 
 def _check_group_size(
-    filename: epath.PathLike, reader: array_record_module.ArrayRecordReader
+    filename: _PathLike, reader: array_record_module.ArrayRecordReader
 ) -> None:
   """Logs an error if the group size of the underlying file is not 1."""
   options = reader.writer_options_string()
