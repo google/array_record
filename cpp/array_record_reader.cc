@@ -28,6 +28,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/optimization.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -225,10 +226,10 @@ template <typename T>
 using IndexedPair = std::pair<uint64_t, T>;
 
 struct ArrayRecordReaderBase::ArrayRecordReaderState {
-  ArrayRecordReaderState(const Options options, ARThreadPool* pool)
+  ArrayRecordReaderState(const Options options, ARThreadPoolRef pool)
       : options(options), pool(pool) {}
   Options options;
-  ARThreadPool* pool;
+  ARThreadPoolRef pool;
   uint64_t num_records = 0;
   uint64_t record_group_size = 0;
   uint64_t chunk_group_size = 0;
@@ -254,7 +255,7 @@ struct ArrayRecordReaderBase::ArrayRecordReaderState {
 };
 
 ArrayRecordReaderBase::ArrayRecordReaderBase(Options options,
-                                             ARThreadPool* pool)
+                                             ARThreadPoolRef pool)
     : state_(std::make_unique<ArrayRecordReaderState>(options, pool)) {}
 
 ArrayRecordReaderBase::~ArrayRecordReaderBase() = default;
@@ -344,7 +345,7 @@ void ArrayRecordReaderBase::Initialize() {
 
   uint32_t max_parallelism = 1;
   if (state_->pool) {
-    max_parallelism = state_->pool->NumThreads();
+    max_parallelism = state_->pool.NumThreads();
     if (state_->options.max_parallelism().has_value()) {
       max_parallelism = std::min<uint32_t>(
           max_parallelism, state_->options.max_parallelism().value());
@@ -952,7 +953,7 @@ bool ArrayRecordReaderBase::ReadAheadFromBuffer(uint64_t buffer_idx) {
   // Used for running one extra task in this thread.
   // Avoid naming this `current_task`, which collides with the macOS SDK's
   // `#define current_task() mach_task_self()` macro in <mach/mach_init.h>.
-  std::function<void()> current_buffer_task = []{};
+  absl::AnyInvocable<void()> current_buffer_task = [] {};
 
   while (state_->future_decoders.size() < max_parallelism) {
     uint64_t buffer_to_add = buffer_idx + state_->future_decoders.size();
@@ -960,10 +961,6 @@ bool ArrayRecordReaderBase::ReadAheadFromBuffer(uint64_t buffer_idx) {
         state_->chunk_offsets->size()) {
       break;
     }
-    // Although our internal ThreadPool takes absl::AnyInvocable which is
-    // movable, OSS ThreadPool only takes std::function which requires all the
-    // captures to be copyable. Therefore we must wrap the promise in a
-    // shared_ptr to copy it over to the scheduled task.
     auto decoder_promise =
         std::make_shared<std::promise<std::vector<ChunkDecoder>>>();
     state_->future_decoders.push(
@@ -1023,9 +1020,9 @@ bool ArrayRecordReaderBase::ReadAheadFromBuffer(uint64_t buffer_idx) {
       decoder_promise->set_value(std::move(decoders));
     };
     if (buffer_to_add == buffer_idx) {
-      current_buffer_task = task;
+      current_buffer_task = std::move(task);
     } else {
-      state_->pool->Schedule(task);
+      state_->pool.Schedule(std::move(task));
     }
   }
   current_buffer_task();

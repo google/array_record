@@ -340,7 +340,7 @@ class ArrayRecordReaderBase : public riegeli::Object {
   uint64_t ChunkEndOffset(uint64_t chunk_idx) const;
 
  protected:
-  explicit ArrayRecordReaderBase(Options options, ARThreadPool* pool);
+  explicit ArrayRecordReaderBase(Options options, ARThreadPoolRef pool);
 
   // Move only. Closes `other` on move.
   ArrayRecordReaderBase(ArrayRecordReaderBase&& other) noexcept;
@@ -398,7 +398,7 @@ class ArrayRecordReader : public ArrayRecordReaderBase {
   // Will read from the `Reader` provided by `src`.
   explicit ArrayRecordReader(riegeli::Initializer<Src> src,
                              Options options = Options(),
-                             ARThreadPool* pool = nullptr)
+                             ARThreadPoolRef pool = nullptr)
       : ArrayRecordReaderBase(std::move(options), pool),
         main_reader_(std::make_unique<TriStatePtr<riegeli::Reader>>(
             std::move(src))) {
@@ -424,7 +424,7 @@ template <typename Src>
 explicit ArrayRecordReader(
     Src&& src,
     ArrayRecordReaderBase::Options options = ArrayRecordReaderBase::Options(),
-    ARThreadPool* pool = nullptr) -> ArrayRecordReader<riegeli::TargetT<Src>>;
+    ARThreadPoolRef pool = nullptr) -> ArrayRecordReader<riegeli::TargetT<Src>>;
 
 }  // namespace array_record
 

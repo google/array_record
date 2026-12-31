@@ -315,7 +315,7 @@ class ArrayRecordWriterBase : public riegeli::Object {
   }
 
  protected:
-  ArrayRecordWriterBase(Options options, ARThreadPool* pool);
+  ArrayRecordWriterBase(Options options, ARThreadPoolRef pool);
 
   // Move only, but we need to override the default for closing the rvalues.
   ArrayRecordWriterBase(ArrayRecordWriterBase&& other) noexcept;
@@ -339,7 +339,7 @@ class ArrayRecordWriterBase : public riegeli::Object {
   class SubmitChunkCallback;
 
   Options options_;
-  ARThreadPool* pool_;
+  ARThreadPoolRef pool_;
   std::unique_ptr<riegeli::ChunkEncoder> chunk_encoder_;
   std::unique_ptr<SubmitChunkCallback> submit_chunk_callback_;
 };
@@ -382,7 +382,7 @@ class ArrayRecordWriter : public ArrayRecordWriterBase {
   // Will write to the `Writer` provided by `dest`.
   explicit ArrayRecordWriter(riegeli::Initializer<Dest> dest,
                              Options options = Options(),
-                             ARThreadPool* pool = nullptr)
+                             ARThreadPoolRef pool = nullptr)
       : ArrayRecordWriterBase(std::move(options), pool),
         main_writer_(std::make_unique<TriStatePtr<SequencedChunkWriterBase>>(
             std::make_unique<SequencedChunkWriter<Dest>>(std::move(dest)))) {
@@ -418,7 +418,7 @@ template <typename Dest>
 explicit ArrayRecordWriter(
     Dest&& dest,
     ArrayRecordWriterBase::Options options = ArrayRecordWriterBase::Options(),
-    ARThreadPool* pool = nullptr) -> ArrayRecordWriter<riegeli::TargetT<Dest>>;
+    ARThreadPoolRef pool = nullptr) -> ArrayRecordWriter<riegeli::TargetT<Dest>>;
 
 }  // namespace array_record
 
