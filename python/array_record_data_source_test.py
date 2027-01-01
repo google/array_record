@@ -355,13 +355,56 @@ class ArrayRecordDataSourcesTest(absltest.TestCase):
     ]
     patcher, opened = self._patch_gcs_reader()
     with patcher:
-      with array_record_data_source.ArrayRecordDataSource(shards) as ar:
+      with array_record_data_source.ArrayRecordDataSource(
+          shards, reader_options={"footer_prefetch_bytes": "4M"}
+      ) as ar:
         self.assertEqual(ar._readers, [None, None])
         self.assertEqual(ar[7], b"7")
     # Counting opens both shards, then the read opens shard 1 again.
-    self.assertCountEqual([path for path, _, _ in opened], shards + shards[1:])
+    self.assertCountEqual(
+        [(path, options) for path, options, _ in opened],
+        [
+            (shards[0], "footer_prefetch_bytes:4M"),
+            (shards[1], "footer_prefetch_bytes:4M"),
+            (shards[1], "readahead_buffer_size:0,footer_prefetch_bytes:4M"),
+        ],
+    )
     for _, _, reader in opened:
       reader.close.assert_called_once()
+
+  def test_counting_forwards_only_footer_prefetch_bytes(self):
+    shard = "gs://test-bucket/digits.array_record-00000-of-00002"
+    with self.subTest("drops_non_footer_options"):
+      patcher, opened = self._patch_gcs_reader()
+      with patcher:
+        ar = array_record_data_source.ArrayRecordDataSource(
+            [shard],
+            reader_options={
+                "footer_prefetch_bytes": "4M",
+                "readahead_buffer_size": "16M",
+                "max_parallelism": "4",
+            },
+        )
+      self.assertLen(ar, 5)
+      self.assertEqual(
+          [(path, options) for path, options, _ in opened],
+          [(shard, "footer_prefetch_bytes:4M")],
+      )
+    with self.subTest("offloaded_used_only_for_reads"):
+      patcher, opened = self._patch_gcs_reader()
+      with patcher:
+        with array_record_data_source.ArrayRecordDataSource(
+            [shard],
+            reader_options={"index_storage_option": "offloaded"},
+        ) as ar:
+          self.assertEqual(ar[0], b"0")
+      self.assertEqual(
+          [(path, options) for path, options, _ in opened],
+          [
+              (shard, ""),
+              (shard, "readahead_buffer_size:0,index_storage_option:offloaded"),
+          ],
+      )
 
   def test_missing_gcs_shard_raises_on_first_read(self):
     # FileInstructions aren't opened in __init__, so the first read opens the

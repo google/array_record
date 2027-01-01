@@ -181,6 +181,7 @@ def _get_read_instructions(
     paths: Sequence[PathLikeOrFileInstruction],
     readers: list[Any] | None = None,
     reader_options_string: str = "",
+    reader_options_string_for_counting: str = "",
 ) -> Sequence[_ReadInstruction]:
   """Constructs ReadInstructions for given paths.
 
@@ -193,6 +194,8 @@ def _get_read_instructions(
     readers: A list with one slot per path that receives the kept readers, or
       None to close every reader.
     reader_options_string: Options for the kept readers.
+    reader_options_string_for_counting: Options for throwaway readers opened
+      only to count records and immediately closed.
 
   Returns:
     One ReadInstruction per path.
@@ -218,7 +221,9 @@ def _get_read_instructions(
         _check_group_size(path, reader)
         end = reader.num_records()
       else:
-        reader = array_record_module.ArrayRecordReader(path)
+        reader = array_record_module.ArrayRecordReader(
+            path, options=reader_options_string_for_counting
+        )
         end = reader.num_records()
         reader.close()
     return _ReadInstruction(path, start, end)
@@ -327,12 +332,21 @@ class ArrayRecordDataSource:
           "Unsupported path format was used. Path format must be "
           "a Sequence, String, pathlib.Path or FileInstruction."
       )
+    reader_options_string_for_counting = ""
     if reader_options is None:
       self._reader_options_string = ""
     else:
       self._reader_options_string = ",".join(
           [f"{k}:{v}" for k, v in reader_options.items()]
       )
+      # Throwaway counting readers close right after num_records(), so
+      # footer_prefetch_bytes is the only option that helps. All other options
+      # (e.g., index_storage_option:offloaded, readahead_buffer_size) are
+      # omitted because they do not help counting and can add extra reads.
+      if "footer_prefetch_bytes" in reader_options:
+        reader_options_string_for_counting = (
+            f"footer_prefetch_bytes:{reader_options['footer_prefetch_bytes']}"
+        )
     # With --grain_reuse_gcs_readers, readers for gs:// paths are opened while
     # counting records and kept. Other readers are opened on first read.
     self._readers: List[Any] = [None] * len(paths)
@@ -341,6 +355,7 @@ class ArrayRecordDataSource:
           paths,
           self._readers if _get_flag_value(_GRAIN_REUSE_GCS_READERS) else None,
           self._reader_options_string,
+          reader_options_string_for_counting=reader_options_string_for_counting,
       )
     except BaseException:
       try:
