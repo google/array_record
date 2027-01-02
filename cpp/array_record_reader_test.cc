@@ -16,8 +16,10 @@ limitations under the License.
 #include "cpp/array_record_reader.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <random>
@@ -31,17 +33,22 @@ limitations under the License.
 #include "absl/base/thread_annotations.h"
 #include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
+#include "absl/strings/cord.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "cpp/array_record_writer.h"
 #include "cpp/common.h"
 #include "cpp/layout.pb.h"
+#include "cpp/parallel_for.h"
 #include "cpp/test_utils.h"
 #include "cpp/thread_pool.h"
 #include "riegeli/base/maker.h"
 #include "riegeli/base/types.h"
+#include "riegeli/bytes/buffer_options.h"
+#include "riegeli/bytes/buffered_reader.h"
 #include "riegeli/bytes/chain_writer.h"
+#include "riegeli/bytes/pullable_reader.h"
 #include "riegeli/bytes/reader.h"
 #include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
@@ -188,6 +195,88 @@ TEST_P(ArrayRecordReaderTest, MoveTest) {
   EXPECT_EQ(reader.RecordGroupSize(), 2);
 
   ASSERT_TRUE(reader.Close());
+}
+
+TEST_P(ArrayRecordReaderTest, ReadRecordWithIndexTest) {
+  std::mt19937 bitgen(42);
+  // Mix of empty, small, and multi-block (>64 KiB) records to exercise
+  // block-header stripping across all compression and transpose modes.
+  std::vector<std::string> records = {
+      "",
+      "short",
+      MTRandomBytes(bitgen, 70000),
+      MTRandomBytes(bitgen, 150000),
+      "tail",
+  };
+
+  for (uint32_t group_size : {1u, 2u}) {
+    for (bool pad : {false, true}) {
+      std::string encoded;
+      auto writer_options = GetWriterOptions()
+                                .set_group_size(group_size)
+                                .set_pad_to_block_boundary(pad);
+      auto writer =
+          ArrayRecordWriter(riegeli::Maker<riegeli::StringWriter>(&encoded),
+                            writer_options, nullptr);
+      for (const std::string& rec : records) {
+        ASSERT_TRUE(writer.WriteRecord(rec));
+      }
+      ASSERT_TRUE(writer.Close());
+
+      auto reader_opt = ArrayRecordReaderBase::Options();
+      reader_opt.set_index_storage_option(index_storage_option());
+      if (optimize_for_random_access()) {
+        reader_opt.set_max_parallelism(0);
+        reader_opt.set_readahead_buffer_size(0);
+      }
+      auto reader = ArrayRecordReader(
+          riegeli::Maker<riegeli::StringReader>(encoded), reader_opt,
+          use_thread_pool() ? get_pool() : nullptr);
+      ASSERT_TRUE(reader.ok()) << reader.status();
+
+      // Sequential position must remain untouched by ReadRecordWithIndex.
+      ASSERT_TRUE(reader.SeekRecord(1));
+      for (uint64_t idx : {3, 0, 4, 2, 1}) {
+        absl::Cord cord_rec;
+        ASSERT_TRUE(reader.ReadRecordWithIndex(idx, cord_rec).ok());
+        EXPECT_EQ(cord_rec, records[idx]);
+        std::string str_rec;
+        ASSERT_TRUE(reader.ReadRecordWithIndex(idx, str_rec).ok());
+        EXPECT_EQ(str_rec, records[idx]);
+      }
+      EXPECT_EQ(reader.RecordIndex(), 1);
+      absl::string_view seq_view;
+      ASSERT_TRUE(reader.ReadRecord(&seq_view));
+      EXPECT_EQ(seq_view, records[1]);
+
+      // Out-of-range checks.
+      absl::Cord oob_cord;
+      EXPECT_EQ(reader.ReadRecordWithIndex(records.size(), oob_cord).code(),
+                absl::StatusCode::kOutOfRange);
+      std::string oob_str;
+      EXPECT_EQ(reader.ReadRecordWithIndex(records.size(), oob_str).code(),
+                absl::StatusCode::kOutOfRange);
+
+      // Duplicate indices in ParallelReadRecordsWithIndices (exercises
+      // group_size:1 single-chunk fast path with repeated entries).
+      std::vector<uint64_t> dup_indices = {2, 2, 0, 3, 2};
+      std::vector<std::string> got(dup_indices.size());
+      ASSERT_TRUE(reader
+                      .ParallelReadRecordsWithIndices(
+                          dup_indices,
+                          [&](uint64_t indices_idx,
+                              absl::string_view data) -> absl::Status {
+                            got[indices_idx] = std::string(data);
+                            return absl::OkStatus();
+                          })
+                      .ok());
+      for (size_t i = 0; i < dup_indices.size(); ++i) {
+        EXPECT_EQ(got[i], records[dup_indices[i]]);
+      }
+
+      ASSERT_TRUE(reader.Close());
+    }
+  }
 }
 
 TEST_P(ArrayRecordReaderTest, RandomDatasetTest) {
@@ -394,6 +483,34 @@ TEST(ArrayRecordReaderOptionTest, ParserTest) {
     EXPECT_EQ(status_or_option.status().code(),
               absl::StatusCode::kInvalidArgument);
   }
+  {
+    auto option = ArrayRecordReaderBase::Options::FromString("").value();
+    EXPECT_TRUE(option.verify_checksum());
+  }
+  {
+    auto option =
+        ArrayRecordReaderBase::Options::FromString("verify_checksum").value();
+    EXPECT_TRUE(option.verify_checksum());
+  }
+  {
+    auto option =
+        ArrayRecordReaderBase::Options::FromString("verify_checksum:true")
+            .value();
+    EXPECT_TRUE(option.verify_checksum());
+  }
+  {
+    auto option =
+        ArrayRecordReaderBase::Options::FromString("verify_checksum:false")
+            .value();
+    EXPECT_FALSE(option.verify_checksum());
+  }
+  {
+    auto status_or_option =
+        ArrayRecordReaderBase::Options::FromString("verify_checksum:invalid");
+    EXPECT_FALSE(status_or_option.ok());
+    EXPECT_EQ(status_or_option.status().code(),
+              absl::StatusCode::kInvalidArgument);
+  }
 }
 
 // Rewrites the footer with the given group size in each chunk offset record
@@ -497,6 +614,336 @@ TEST(ArrayRecordReaderTest, GroupSizeZero) {
   EXPECT_FALSE(reader.status().ok()) << reader.status().message();
   EXPECT_EQ(reader.status().code(), absl::StatusCode::kInvalidArgument)
       << reader.status().message();
+}
+
+TEST(ArrayRecordReaderTest, NonZeroRecordsWithZeroChunksFailsInitialize) {
+  std::string encoded;
+  auto writer_options =
+      ArrayRecordWriterBase::Options().set_group_size(1).set_uncompressed();
+  auto writer = ArrayRecordWriter(
+      riegeli::Maker<riegeli::StringWriter>(&encoded), writer_options, nullptr);
+  ASSERT_TRUE(writer.WriteRecord("test"));
+  ASSERT_TRUE(writer.Close());
+
+  // Malformed footer declaring num_records=1 but num_chunks=0 (leaving
+  // record_group_size=0) must fail during Initialize() instead of dividing by
+  // zero on subsequent indexed reads.
+  std::string corrupted =
+      CorruptFooter(encoded, /*new_group_size=*/0, /*new_num_chunks=*/0);
+  auto reader = ArrayRecordReader(
+      riegeli::Maker<riegeli::StringReader>(corrupted),
+      ArrayRecordReaderBase::Options(), nullptr);
+  EXPECT_FALSE(reader.ok());
+  EXPECT_EQ(reader.status().code(), absl::StatusCode::kInvalidArgument)
+      << reader.status().message();
+}
+
+TEST(ArrayRecordReaderTest, EmptyFileIndexedReadsReturnOutOfRange) {
+  std::string encoded;
+  auto writer = ArrayRecordWriter(
+      riegeli::Maker<riegeli::StringWriter>(&encoded),
+      ArrayRecordWriterBase::Options().set_group_size(1).set_uncompressed(),
+      nullptr);
+  ASSERT_TRUE(writer.Close());
+
+  auto reader = ArrayRecordReader(
+      riegeli::Maker<riegeli::StringReader>(encoded),
+      ArrayRecordReaderBase::Options(), nullptr);
+  ASSERT_TRUE(reader.ok()) << reader.status();
+  EXPECT_EQ(reader.NumRecords(), 0);
+  EXPECT_EQ(reader.RecordGroupSize(), 0);
+
+  std::string str_rec;
+  EXPECT_EQ(reader.ReadRecordWithIndex(0, str_rec).code(),
+            absl::StatusCode::kOutOfRange);
+  absl::Cord cord_rec;
+  EXPECT_EQ(reader.ReadRecordWithIndex(0, cord_rec).code(),
+            absl::StatusCode::kOutOfRange);
+  EXPECT_EQ(
+      reader
+          .ReadRecordWithIndex(0,
+                               [](size_t) -> absl::StatusOr<char*> {
+                                 return nullptr;
+                               })
+          .code(),
+      absl::StatusCode::kOutOfRange);
+  std::vector<uint64_t> indices = {0, 1};
+  EXPECT_EQ(
+      reader
+          .ParallelReadRecordsWithIndices(
+              indices,
+              [](uint64_t, size_t) -> absl::StatusOr<char*> { return nullptr; })
+          .code(),
+      absl::StatusCode::kOutOfRange);
+  absl::string_view seq_rec;
+  EXPECT_FALSE(reader.ReadRecord(&seq_rec));
+  EXPECT_TRUE(reader.ok());
+  ASSERT_TRUE(reader.Close());
+}
+
+TEST(ArrayRecordReaderTest, CraftedMultiRecordChunkHeaderInGroupSizeOneFails) {
+  std::string encoded;
+  {
+    auto writer = ArrayRecordWriter(
+        riegeli::Maker<riegeli::StringWriter>(&encoded),
+        ArrayRecordWriterBase::Options().set_group_size(1).set_uncompressed(),
+        nullptr);
+    ASSERT_TRUE(writer.WriteRecord("hello"));
+    ASSERT_TRUE(writer.Close());
+  }
+  uint64_t chunk0_offset = 0;
+  {
+    auto probe = ArrayRecordReader(
+        riegeli::Maker<riegeli::StringReader>(encoded),
+        ArrayRecordReaderBase::Options().set_readahead_buffer_size(0), nullptr);
+    ASSERT_TRUE(probe.ok()) << probe.status();
+    chunk0_offset = probe.ChunkStartOffset(0);
+    ASSERT_TRUE(probe.Close());
+  }
+  // Locate data chunk 0's header (skipping a 24-byte block header if aligned to
+  // a 64 KiB boundary) and rewrite its `num_records` to a huge untrusted value
+  // with a valid header hash.
+  constexpr uint64_t kBlockSize = 64 * 1024;
+  constexpr uint64_t kBlockHeaderSize = 24;
+  const uint64_t header_pos =
+      chunk0_offset + (chunk0_offset % kBlockSize == 0 ? kBlockHeaderSize : 0);
+  riegeli::ChunkHeader orig_header;
+  ASSERT_GE(encoded.size(), header_pos + orig_header.size());
+  std::memcpy(orig_header.bytes(), encoded.data() + header_pos,
+              orig_header.size());
+  ASSERT_EQ(orig_header.computed_header_hash(),
+            orig_header.stored_header_hash());
+  ASSERT_EQ(orig_header.num_records(), 1u);
+
+  riegeli::Chunk crafted_chunk;
+  {
+    riegeli::ChainWriter<> chain_writer(&crafted_chunk.data);
+    ASSERT_TRUE(chain_writer.Write(
+        absl::string_view(encoded.data() + header_pos + orig_header.size(),
+                          orig_header.data_size())));
+    ASSERT_TRUE(chain_writer.Close());
+  }
+  riegeli::ChunkHeader crafted_header(
+      crafted_chunk.data, orig_header.chunk_type(),
+      /*num_records=*/uint64_t{1} << 40, orig_header.decoded_data_size());
+  std::memcpy(encoded.data() + header_pos, crafted_header.bytes(),
+              crafted_header.size());
+
+  auto reader = ArrayRecordReader(
+      riegeli::Maker<riegeli::StringReader>(encoded),
+      ArrayRecordReaderBase::Options().set_readahead_buffer_size(0), nullptr);
+  ASSERT_TRUE(reader.ok()) << reader.status();
+
+  std::string str_rec;
+  absl::Status s1 = reader.ReadRecordWithIndex(0, str_rec);
+  EXPECT_EQ(s1.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(s1.message(), HasSubstr("num_records == 1"));
+
+  absl::Cord cord_rec;
+  absl::Status s2 = reader.ReadRecordWithIndex(0, cord_rec);
+  EXPECT_EQ(s2.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(s2.message(), HasSubstr("num_records == 1"));
+
+  absl::Status s3 = reader.ReadRecordWithIndex(
+      0, [](size_t) -> absl::StatusOr<char*> {
+        return absl::InternalError("alloc_dest should not be called");
+      });
+  EXPECT_EQ(s3.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(s3.message(), HasSubstr("num_records == 1"));
+  ASSERT_TRUE(reader.Close());
+}
+
+TEST(ArrayRecordReaderTest, VerifyChecksumOptionAcrossAllReadMethods) {
+  // Use records that span a 64 KiB block boundary as well as small records so
+  // both single-block and multi-block chunks are covered.
+  const std::string kMarker = "CHECKSUM_PAYLOAD_MARKER_";
+  std::vector<std::string> records = {
+      kMarker + "0_" + std::string(70000, 'A'),
+      kMarker + "1_short",
+      kMarker + "2_" + std::string(1000, 'B'),
+  };
+
+  for (uint32_t group_size : {1u, 2u}) {
+    SCOPED_TRACE(absl::StrCat("group_size=", group_size));
+    std::string encoded;
+    {
+      auto writer = ArrayRecordWriter(
+          riegeli::Maker<riegeli::StringWriter>(&encoded),
+          ArrayRecordWriterBase::Options()
+              .set_group_size(group_size)
+              .set_uncompressed(),
+          nullptr);
+      for (const std::string& rec : records) {
+        ASSERT_TRUE(writer.WriteRecord(rec));
+      }
+      ASSERT_TRUE(writer.Close());
+    }
+
+    // Corrupt a payload byte in record 0 without modifying chunk headers.
+    std::string corrupted = encoded;
+    size_t marker_pos = corrupted.find(kMarker + "0_");
+    ASSERT_NE(marker_pos, std::string::npos);
+    corrupted[marker_pos] ^= 0x01;
+    std::vector<std::string> expected_corrupted = records;
+    expected_corrupted[0][0] ^= 0x01;
+
+    // Default (`verify_checksum:true`) must reject corrupted payload across all
+    // read methods (and across both BufferedReader/StringReader and
+    // PullableReader/Cord paths).
+    {
+      auto reader = ArrayRecordReader(
+          riegeli::Maker<riegeli::StringReader>(corrupted),
+          ArrayRecordReaderBase::Options()
+              .set_readahead_buffer_size(0)
+              .set_max_parallelism(0),
+          nullptr);
+      ASSERT_TRUE(reader.ok()) << reader.status();
+      std::string out;
+      EXPECT_EQ(reader.ReadRecordWithIndex(0, out).code(),
+                absl::StatusCode::kInvalidArgument);
+      absl::Cord cord_out;
+      EXPECT_EQ(reader.ReadRecordWithIndex(0, cord_out).code(),
+                absl::StatusCode::kInvalidArgument);
+      EXPECT_EQ(
+          reader
+              .ReadRecordWithIndex(0,
+                                   [&](size_t sz) -> absl::StatusOr<char*> {
+                                     out.resize(sz);
+                                     return out.data();
+                                   })
+              .code(),
+          absl::StatusCode::kInvalidArgument);
+      std::vector<uint64_t> indices = {0, 1};
+      EXPECT_EQ(
+          reader
+              .ParallelReadRecordsWithIndices(
+                  indices, [](uint64_t, absl::string_view) {
+                    return absl::OkStatus();
+                  })
+              .code(),
+          absl::StatusCode::kInvalidArgument);
+      EXPECT_EQ(
+          reader
+              .ParallelReadRecordsWithIndices(
+                  indices,
+                  [&](uint64_t, size_t sz) -> absl::StatusOr<char*> {
+                    out.resize(sz);
+                    return out.data();
+                  })
+              .code(),
+          absl::StatusCode::kInvalidArgument);
+      EXPECT_EQ(reader
+                    .ParallelReadRecords([](uint64_t, absl::string_view) {
+                      return absl::OkStatus();
+                    })
+                    .code(),
+                absl::StatusCode::kInvalidArgument);
+      EXPECT_EQ(
+          reader
+              .ParallelReadRecordsInRange(
+                  0, 2,
+                  [](uint64_t, absl::string_view) { return absl::OkStatus(); })
+              .code(),
+          absl::StatusCode::kInvalidArgument);
+      absl::string_view seq_view;
+      EXPECT_FALSE(reader.ReadRecord(&seq_view));
+      EXPECT_EQ(reader.status().code(), absl::StatusCode::kInvalidArgument);
+    }
+
+    // `verify_checksum:false` skips payload data-hash verification across all
+    // read methods, returning the modified payload bytes.
+    for (bool parallel_readahead : {false, true}) {
+      auto opts = ArrayRecordReaderBase::Options().set_verify_checksum(false);
+      if (!parallel_readahead) {
+        opts.set_readahead_buffer_size(0).set_max_parallelism(0);
+      } else {
+        opts.set_readahead_buffer_size(256 * 1024).set_max_parallelism(2);
+      }
+      auto reader = ArrayRecordReader(
+          riegeli::Maker<riegeli::StringReader>(corrupted), opts,
+          parallel_readahead ? ArrayRecordGlobalPool() : nullptr);
+      ASSERT_TRUE(reader.ok()) << reader.status();
+
+      std::string out;
+      ASSERT_TRUE(reader.ReadRecordWithIndex(0, out).ok())
+          << reader.ReadRecordWithIndex(0, out);
+      EXPECT_EQ(out, expected_corrupted[0]);
+
+      absl::Cord cord_out;
+      ASSERT_TRUE(reader.ReadRecordWithIndex(0, cord_out).ok());
+      EXPECT_EQ(cord_out, expected_corrupted[0]);
+
+      std::string alloc_out;
+      ASSERT_TRUE(reader
+                      .ReadRecordWithIndex(
+                          0,
+                          [&](size_t sz) -> absl::StatusOr<char*> {
+                            alloc_out.resize(sz);
+                            return alloc_out.data();
+                          })
+                      .ok());
+      EXPECT_EQ(alloc_out, expected_corrupted[0]);
+
+      std::vector<uint64_t> indices = {2, 0, 1};
+      std::vector<std::string> cb_got(indices.size());
+      ASSERT_TRUE(
+          reader
+              .ParallelReadRecordsWithIndices(
+                  indices,
+                  [&](uint64_t pos, absl::string_view data) {
+                    cb_got[pos] = std::string(data);
+                    return absl::OkStatus();
+                  })
+              .ok());
+      for (size_t i = 0; i < indices.size(); ++i) {
+        EXPECT_EQ(cb_got[i], expected_corrupted[indices[i]]);
+      }
+
+      std::vector<std::string> direct_got(indices.size());
+      ASSERT_TRUE(
+          reader
+              .ParallelReadRecordsWithIndices(
+                  indices,
+                  [&](uint64_t pos, size_t sz) -> absl::StatusOr<char*> {
+                    direct_got[pos].resize(sz);
+                    return direct_got[pos].data();
+                  })
+              .ok());
+      for (size_t i = 0; i < indices.size(); ++i) {
+        EXPECT_EQ(direct_got[i], expected_corrupted[indices[i]]);
+      }
+
+      std::vector<std::string> all_got(records.size());
+      ASSERT_TRUE(
+          reader
+              .ParallelReadRecords([&](uint64_t idx, absl::string_view data) {
+                all_got[idx] = std::string(data);
+                return absl::OkStatus();
+              })
+              .ok());
+      EXPECT_EQ(all_got, expected_corrupted);
+
+      std::vector<std::string> range_got(2);
+      ASSERT_TRUE(
+          reader
+              .ParallelReadRecordsInRange(
+                  0, 2,
+                  [&](uint64_t idx, absl::string_view data) {
+                    range_got[idx] = std::string(data);
+                    return absl::OkStatus();
+                  })
+              .ok());
+      EXPECT_EQ(range_got[0], expected_corrupted[0]);
+      EXPECT_EQ(range_got[1], expected_corrupted[1]);
+
+      for (size_t i = 0; i < records.size(); ++i) {
+        absl::string_view seq_view;
+        ASSERT_TRUE(reader.ReadRecord(&seq_view)) << reader.status();
+        EXPECT_EQ(seq_view, expected_corrupted[i]);
+      }
+      ASSERT_TRUE(reader.Close());
+    }
+  }
 }
 
 TEST(ArrayRecordReaderTest, OutOfBoundsChunkIdx) {
@@ -1597,6 +2044,290 @@ TEST(ChunkLengthDeclarationLargeTest, ChunksSpanningBlockBoundaries) {
                                        footer_chunk, chunks[2]));
     }
     EXPECT_TRUE(reader.Close()) << reader.status();
+  }
+}
+
+TEST(ArrayRecordReaderTest, ReadRecordWithIndexConcurrent) {
+  std::mt19937 bitgen(7);
+  constexpr size_t kNumRecords = 32;
+  std::vector<std::string> records(kNumRecords);
+  for (size_t i = 0; i < kNumRecords; ++i) {
+    records[i] = MTRandomBytes(bitgen, (i % 4 == 0) ? 100000 : 512);
+  }
+  std::string encoded;
+  {
+    auto writer = ArrayRecordWriter(
+        riegeli::Maker<riegeli::StringWriter>(&encoded),
+        ArrayRecordWriterBase::Options().set_group_size(1).set_zstd(),
+        ArrayRecordGlobalPool());
+    for (const std::string& rec : records) {
+      ASSERT_TRUE(writer.WriteRecord(rec));
+    }
+    ASSERT_TRUE(writer.Close());
+  }
+  auto reader = ArrayRecordReader(
+      riegeli::Maker<riegeli::StringReader>(encoded),
+      ArrayRecordReaderBase::Options().set_readahead_buffer_size(0),
+      ArrayRecordGlobalPool());
+  ASSERT_TRUE(reader.ok()) << reader.status();
+
+  ParallelFor<1>(Seq(kNumRecords * 4), ArrayRecordGlobalPool(), [&](size_t i) {
+    const uint64_t idx = i % kNumRecords;
+    absl::Cord cord_rec;
+    ASSERT_TRUE(reader.ReadRecordWithIndex(idx, cord_rec).ok());
+    EXPECT_EQ(cord_rec, records[idx]);
+  });
+  EXPECT_TRUE(reader.Close()) << reader.status();
+}
+
+// Simulates a `BufferedReader` backing reader (such as `GcsReader` or
+// `FdReader`) with a small internal buffer to verify direct reads.
+class DirectReadCountingBufferedReader : public riegeli::BufferedReader {
+ public:
+  DirectReadCountingBufferedReader(absl::string_view data, size_t buffer_size,
+                                   std::atomic<int>* read_calls,
+                                   std::atomic<size_t>* last_read_size,
+                                   std::atomic<uint64_t>* last_length_hint)
+      : BufferedReader(
+            riegeli::BufferOptions().set_buffer_size(buffer_size)),
+        data_(data),
+        read_calls_(read_calls),
+        last_read_size_(last_read_size),
+        last_length_hint_(last_length_hint) {
+    set_exact_size(data_.size());
+  }
+
+  bool SupportsRandomAccess() override { return true; }
+  bool SupportsNewReader() override { return true; }
+
+ protected:
+  bool ReadInternal(size_t min_length, size_t max_length, char* dest) override {
+    if (limit_pos() >= data_.size()) return false;
+    const size_t avail = data_.size() - static_cast<size_t>(limit_pos());
+    const size_t n = std::min(max_length, avail);
+    std::memcpy(dest, data_.data() + limit_pos(), n);
+    move_limit_pos(n);
+    read_calls_->fetch_add(1);
+    last_read_size_->store(n);
+    return n >= min_length;
+  }
+
+  bool SeekBehindBuffer(riegeli::Position new_pos) override {
+    set_limit_pos(std::min<riegeli::Position>(new_pos, data_.size()));
+    return new_pos <= data_.size();
+  }
+
+  std::unique_ptr<riegeli::Reader> NewReaderImpl(
+      riegeli::Position initial_pos) override {
+    return NewReaderWithLengthHintImpl(initial_pos, 0);
+  }
+
+  std::unique_ptr<riegeli::Reader> NewReaderWithLengthHintImpl(
+      riegeli::Position initial_pos, riegeli::Position length_hint) override {
+    last_length_hint_->store(length_hint);
+    auto r = std::make_unique<DirectReadCountingBufferedReader>(
+        data_, buffer_options().max_buffer_size(), read_calls_,
+        last_read_size_, last_length_hint_);
+    r->Seek(initial_pos);
+    return r;
+  }
+
+ private:
+  absl::string_view data_;
+  std::atomic<int>* read_calls_;
+  std::atomic<size_t>* last_read_size_;
+  std::atomic<uint64_t>* last_length_hint_;
+};
+
+// Simulates a `PullableReader` backing reader (such as `FileReaderBase` or a
+// custom Cord-backed cloud reader) with a small internal buffer to verify
+// `Read(length, absl::Cord&)` direct reads instead of `PullBehindScratch`
+// loops.
+class DirectReadCountingPullableReader : public riegeli::PullableReader {
+ public:
+  DirectReadCountingPullableReader(absl::string_view data, size_t buffer_size,
+                                   std::atomic<int>* pull_calls,
+                                   std::atomic<int>* direct_cord_reads,
+                                   std::atomic<size_t>* last_cord_read_size,
+                                   std::atomic<uint64_t>* last_length_hint)
+      : data_(data),
+        buffer_size_(buffer_size),
+        pull_calls_(pull_calls),
+        direct_cord_reads_(direct_cord_reads),
+        last_cord_read_size_(last_cord_read_size),
+        last_length_hint_(last_length_hint) {}
+
+  bool SupportsRandomAccess() override { return true; }
+  bool SupportsNewReader() override { return true; }
+
+ protected:
+  bool PullBehindScratch(size_t /*recommended_length*/) override {
+    if (limit_pos() >= data_.size()) return false;
+    const size_t avail = data_.size() - static_cast<size_t>(limit_pos());
+    const size_t n = std::min(buffer_size_, avail);
+    set_buffer(data_.data() + limit_pos(), n);
+    move_limit_pos(n);
+    pull_calls_->fetch_add(1);
+    return true;
+  }
+
+  bool ReadBehindScratch(size_t length, absl::Cord& dest) override {
+    const size_t cur = static_cast<size_t>(pos());
+    set_buffer();
+    set_limit_pos(cur);
+    if (cur >= data_.size()) return false;
+    const size_t n = std::min(length, data_.size() - cur);
+    dest.Append(data_.substr(cur, n));
+    move_limit_pos(n);
+    direct_cord_reads_->fetch_add(1);
+    last_cord_read_size_->store(n);
+    return n == length;
+  }
+
+  bool SeekBehindScratch(riegeli::Position new_pos) override {
+    set_buffer();
+    set_limit_pos(std::min<riegeli::Position>(new_pos, data_.size()));
+    return new_pos <= data_.size();
+  }
+
+  std::optional<riegeli::Position> SizeImpl() override { return data_.size(); }
+
+  std::unique_ptr<riegeli::Reader> NewReaderImpl(
+      riegeli::Position initial_pos) override {
+    return NewReaderWithLengthHintImpl(initial_pos, 0);
+  }
+
+  std::unique_ptr<riegeli::Reader> NewReaderWithLengthHintImpl(
+      riegeli::Position initial_pos, riegeli::Position length_hint) override {
+    last_length_hint_->store(length_hint);
+    auto r = std::make_unique<DirectReadCountingPullableReader>(
+        data_, buffer_size_, pull_calls_, direct_cord_reads_,
+        last_cord_read_size_, last_length_hint_);
+    r->Seek(initial_pos);
+    return r;
+  }
+
+ private:
+  absl::string_view data_;
+  size_t buffer_size_;
+  std::atomic<int>* pull_calls_;
+  std::atomic<int>* direct_cord_reads_;
+  std::atomic<size_t>* last_cord_read_size_;
+  std::atomic<uint64_t>* last_length_hint_;
+};
+
+TEST(ArrayRecordReaderTest,
+     ReadRecordWithIndexDirectReadForBufferedAndPullableReaders) {
+  std::mt19937 bitgen(777);
+  std::vector<std::string> records = {
+      "small-record",
+      MTRandomBytes(bitgen, 150000),
+      MTRandomBytes(bitgen, 200000),
+  };
+  for (const std::string& opts :
+       {"group_size:1,uncompressed", "group_size:1,zstd:3"}) {
+    std::string encoded;
+    auto writer_opts = ArrayRecordWriterBase::Options::FromString(opts);
+    ASSERT_TRUE(writer_opts.ok()) << writer_opts.status();
+    {
+      auto writer = ArrayRecordWriter(
+          riegeli::Maker<riegeli::StringWriter>(&encoded), *writer_opts,
+          nullptr);
+      for (const std::string& rec : records) {
+        ASSERT_TRUE(writer.WriteRecord(rec));
+      }
+      ASSERT_TRUE(writer.Close()) << writer.status();
+    }
+
+    // 1. BufferedReader (e.g. GcsReader / FdReader) with 1 KiB buffer size.
+    {
+      std::atomic<int> read_calls{0};
+      std::atomic<size_t> last_read_size{0};
+      std::atomic<uint64_t> last_length_hint{0};
+      auto reader = ArrayRecordReader(
+          riegeli::Maker<DirectReadCountingBufferedReader>(
+              encoded, /*buffer_size=*/1024, &read_calls, &last_read_size,
+              &last_length_hint),
+          ArrayRecordReaderBase::Options().set_readahead_buffer_size(0),
+          nullptr);
+      ASSERT_TRUE(reader.ok()) << reader.status();
+
+      for (uint64_t idx : {1u, 2u}) {
+        const uint64_t expected_chunk_len =
+            reader.ChunkEndOffset(idx) - reader.ChunkStartOffset(idx);
+        ASSERT_GT(expected_chunk_len, 1024u);
+
+        read_calls.store(0);
+        last_read_size.store(0);
+        last_length_hint.store(0);
+        std::string got;
+        ASSERT_TRUE(reader.ReadRecordWithIndex(idx, got).ok());
+        EXPECT_EQ(got, records[idx]);
+        EXPECT_EQ(read_calls.load(), 1);
+        EXPECT_EQ(last_read_size.load(), expected_chunk_len);
+        EXPECT_EQ(last_length_hint.load(), expected_chunk_len);
+
+        read_calls.store(0);
+        last_read_size.store(0);
+        last_length_hint.store(0);
+        std::string direct_got;
+        ASSERT_TRUE(
+            reader
+                .ReadRecordWithIndex(idx,
+                                     [&](size_t size) -> absl::StatusOr<char*> {
+                                       direct_got.resize(size);
+                                       return direct_got.data();
+                                     })
+                .ok());
+        EXPECT_EQ(direct_got, records[idx]);
+        EXPECT_EQ(read_calls.load(), 1);
+        EXPECT_EQ(last_read_size.load(), expected_chunk_len);
+        EXPECT_EQ(last_length_hint.load(), expected_chunk_len);
+      }
+      EXPECT_TRUE(reader.Close()) << reader.status();
+    }
+
+    // 2. PullableReader (e.g. FileReaderBase / custom Cord-backed reader) with
+    // 1 KiB buffer size.
+    {
+      std::atomic<int> pull_calls{0};
+      std::atomic<int> direct_cord_reads{0};
+      std::atomic<size_t> last_cord_read_size{0};
+      std::atomic<uint64_t> last_length_hint{0};
+      auto reader = ArrayRecordReader(
+          riegeli::Maker<DirectReadCountingPullableReader>(
+              encoded, /*buffer_size=*/1024, &pull_calls, &direct_cord_reads,
+              &last_cord_read_size, &last_length_hint),
+          ArrayRecordReaderBase::Options().set_readahead_buffer_size(0),
+          nullptr);
+      ASSERT_TRUE(reader.ok()) << reader.status();
+
+      for (uint64_t idx : {1u, 2u}) {
+        const uint64_t expected_chunk_len =
+            reader.ChunkEndOffset(idx) - reader.ChunkStartOffset(idx);
+        ASSERT_GT(expected_chunk_len, 1024u);
+
+        pull_calls.store(0);
+        direct_cord_reads.store(0);
+        last_cord_read_size.store(0);
+        last_length_hint.store(0);
+        std::string direct_got;
+        ASSERT_TRUE(
+            reader
+                .ReadRecordWithIndex(idx,
+                                     [&](size_t size) -> absl::StatusOr<char*> {
+                                       direct_got.resize(size);
+                                       return direct_got.data();
+                                     })
+                .ok());
+        EXPECT_EQ(direct_got, records[idx]);
+        EXPECT_EQ(pull_calls.load(), 0);
+        EXPECT_EQ(direct_cord_reads.load(), 1);
+        EXPECT_EQ(last_cord_read_size.load(), expected_chunk_len);
+        EXPECT_EQ(last_length_hint.load(), expected_chunk_len);
+      }
+      EXPECT_TRUE(reader.Close()) << reader.status();
+    }
   }
 }
 

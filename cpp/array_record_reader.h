@@ -44,6 +44,7 @@ limitations under the License.
 #include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/cord.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "cpp/common.h"
@@ -81,7 +82,8 @@ class ArrayRecordReaderBase : public riegeli::Object {
     //     "readahead_buffer_size" ":" readahead_buffer_size |
     //     "max_parallelism" ":" max_parallelism |
     //     "index_storage_option" ":" index_storage_option |
-    //     "footer_prefetch_bytes" ":" footer_prefetch_bytes
+    //     "footer_prefetch_bytes" ":" footer_prefetch_bytes |
+    //     "verify_checksum" ":" verify_checksum
     //   readahead_buffer_size ::= non-negative integer expressed as real with
     //     optional suffix [BKMG]. (Example 16MB). Set to 0 optimizes random
     //     access performance. Defaults 0.
@@ -96,6 +98,10 @@ class ArrayRecordReaderBase : public riegeli::Object {
     //     `index_storage_option` is `in_memory`, and 0 when `offloaded`.
     //     Values > 0 are only supported with `index_storage_option:in_memory`.
     //     The first read still covers the 64KB postscript with smaller values.
+    //   verify_checksum ::= `true` or `false`. Defaults to `true`. When `false`,
+    //     skips chunk payload data-hash verification across all read methods
+    //     (chunk header hashes and postscript/footer checksums are always
+    //     verified).
     // ```
     static absl::StatusOr<Options> FromString(absl::string_view text);
 
@@ -151,11 +157,22 @@ class ArrayRecordReaderBase : public riegeli::Object {
       return std::max(footer_prefetch_bytes(), kPostscriptBytes);
     }
 
+    // If true (default), verifies the chunk data hash (HighwayHash) for every
+    // data chunk read. Setting this to false skips payload checksum
+    // verification across all read methods to reduce CPU overhead (chunk header
+    // hashes and postscript/footer checksums are always verified).
+    Options& set_verify_checksum(bool verify_checksum) {
+      verify_checksum_ = verify_checksum;
+      return *this;
+    }
+    bool verify_checksum() const { return verify_checksum_; }
+
    private:
     std::optional<uint32_t> max_parallelism_ = std::nullopt;
     uint64_t readahead_buffer_size_ = kDefaultReadaheadBufferSize;
     IndexStorageOption index_storage_option_ = IndexStorageOption::kInMemory;
     std::optional<uint64_t> footer_prefetch_bytes_ = std::nullopt;
+    bool verify_checksum_ = true;
   };
 
   // Reads the entire file in parallel and invokes the callback function of
@@ -215,6 +232,18 @@ class ArrayRecordReaderBase : public riegeli::Object {
       absl::FunctionRef<absl::Status(/*indices_index=*/uint64_t,
                                      /*record_data=*/absl::string_view)>
           callback) const;
+
+  // Reads the records with user supplied indices in parallel directly into
+  // caller-allocated buffers. `alloc_dest(indices_index, size)` may be invoked
+  // concurrently from multiple threads (at most once per `indices_index` in
+  // `[0, indices.size())`) and must return a writable buffer of at least `size`
+  // bytes (or a non-OK status on failure). When `size == 0`, the returned
+  // pointer is not dereferenced.
+  absl::Status ParallelReadRecordsWithIndices(
+      absl::Span<const uint64_t> indices,
+      absl::FunctionRef<absl::StatusOr<char*>(/*indices_index=*/uint64_t,
+                                              /*size=*/size_t)>
+          alloc_dest) const;
 
   // Reads the records with user supplied indices and invokes the callback
   // function of signature:
@@ -295,6 +324,30 @@ class ArrayRecordReaderBase : public riegeli::Object {
           return callback(recrod_index, std::move(record_proto));
         });
   }
+
+  // Reads a single record at `record_index` into `record`.
+  //
+  // This method is const and thread-safe and does not affect `RecordIndex()`
+  // or sequential `ReadRecord()` state. For files written with `group_size:1`
+  // and simple (non-transposed) chunks, this uses a direct single-read fast
+  // path without constructing a `DefaultChunkReader` or `ChunkDecoder`.
+  absl::Status ReadRecordWithIndex(uint64_t record_index,
+                                   absl::Cord& record) const;
+  absl::Status ReadRecordWithIndex(uint64_t record_index,
+                                   std::string& record) const;
+  // Reads a single record at `record_index` directly into a caller-allocated
+  // buffer. `alloc_dest(size)` is called once with the exact decoded record
+  // size and must return a writable buffer of at least `size` bytes (or a
+  // non-OK status on failure). When `size == 0`, the returned pointer is not
+  // dereferenced.
+  //
+  // For `group_size:1` simple chunks (including Zstd-compressed chunks), this
+  // decompresses directly into the destination buffer with no intermediate
+  // record copy.
+  absl::Status ReadRecordWithIndex(
+      uint64_t record_index,
+      absl::FunctionRef<absl::StatusOr<char*>(/*size=*/size_t)> alloc_dest)
+      const;
 
   // Number of records in the opened file.
   uint64_t NumRecords() const;

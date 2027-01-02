@@ -19,6 +19,7 @@ import os
 import pathlib
 import pickle
 import threading
+import time
 from unittest import mock
 
 from absl import flags
@@ -159,8 +160,18 @@ class ArrayRecordDataSourcesTest(absltest.TestCase):
         self.testdata_dir / "digits.array_record-00000-of-00002",
         self.testdata_dir / "digits.array_record-00001-of-00002",
     ]) as ar:
+      self.assertEqual(ar.__getitems__([]), [])
+      self.assertEqual(ar.__getitems__([3]), [b"3"])
       actual_data = ar.__getitems__(indices_to_read)
+      executor = ar._executor
+      self.assertIsNotNone(executor)
+      dup_indices = [9, 0, 9, 5, 0]
+      self.assertEqual(
+          ar.__getitems__(dup_indices), [b"9", b"0", b"9", b"5", b"0"]
+      )
+      self.assertIs(ar._executor, executor)
     self.assertEqual(expected_data, actual_data)
+    self.assertIsNone(ar._executor)
     self.assertTrue(all(reader is None for reader in ar._readers))
 
   def test_array_record_data_source_offloaded_index(self):
@@ -535,6 +546,76 @@ class ArrayRecordDataSourcesTest(absltest.TestCase):
         self.assertTrue(get_flag_value(reuse))
       with flagsaver.flagsaver(array_record_test_true_by_default=False):
         self.assertFalse(get_flag_value(_TRUE_BY_DEFAULT))
+
+  def test_getitems_duplicate_keys_and_nonzero_readahead(self):
+    with array_record_data_source.ArrayRecordDataSource([
+        self.testdata_dir / "digits.array_record-00000-of-00002",
+        self.testdata_dir / "digits.array_record-00001-of-00002",
+    ]) as ar:
+      self.assertEqual(
+          ar.__getitems__([0, 2, 0, 5, 2, 9]),
+          [b"0", b"2", b"0", b"5", b"2", b"9"],
+      )
+    with array_record_data_source.ArrayRecordDataSource(
+        [self.testdata_dir / "digits.array_record-00000-of-00002"],
+        reader_options={"readahead_buffer_size": "16M"},
+    ) as ar_readahead:
+      self.assertEqual(ar_readahead.__getitems__([0, 2, 4]), [b"0", b"2", b"4"])
+
+  def test_close_readers_waits_for_inflight_open_futures(self):
+    # Regression test: if one open_future fails during __getitems__ and __exit__
+    # invokes _close_readers(), it must wait for in-flight open_futures to
+    # finish before closing self._readers so no newly opened reader leaks.
+    shard1_started = threading.Event()
+    release_shard1 = threading.Event()
+    created_reader = mock.MagicMock()
+    created_reader.record_group_size.return_value = 1
+    created_reader.writer_options_string.return_value = "group_size:1,"
+
+    def fake_create_reader(filename, options):
+      del options
+      if filename.endswith("00000-of-00002"):
+        shard1_started.wait(timeout=5.0)
+        raise RuntimeError("boom opening shard 0")
+      shard1_started.set()
+      release_shard1.wait(timeout=5.0)
+      return created_reader
+
+    def release_later():
+      shard1_started.wait(timeout=5.0)
+      time.sleep(0.05)
+      release_shard1.set()
+
+    releaser = threading.Thread(target=release_later)
+    releaser.start()
+    try:
+      with self.assertRaisesRegex(RuntimeError, "boom opening shard 0"):
+        with array_record_data_source.ArrayRecordDataSource([
+            self.testdata_dir / "digits.array_record-00000-of-00002",
+            self.testdata_dir / "digits.array_record-00001-of-00002",
+        ]) as ar:
+          with mock.patch.object(
+              array_record_data_source,
+              "_create_reader",
+              side_effect=fake_create_reader,
+          ):
+            ar.__getitems__([0, 5])
+    finally:
+      release_shard1.set()
+      releaser.join(timeout=5.0)
+
+    created_reader.close.assert_called_once()
+
+  def test_init_error_closes_readers_without_attribute_error(self):
+    with mock.patch.object(
+        array_record_data_source,
+        "_get_read_instructions",
+        side_effect=RuntimeError("init boom"),
+    ):
+      with self.assertRaisesRegex(RuntimeError, "init boom"):
+        array_record_data_source.ArrayRecordDataSource([
+            self.testdata_dir / "digits.array_record-00000-of-00002",
+        ])
 
 
 class RunInParallelTest(parameterized.TestCase):

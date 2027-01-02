@@ -480,6 +480,192 @@ class ArrayRecordModuleTest(absltest.TestCase):
     batch_fetch = reader.read(indices)
     self.assertEqual(expected, batch_fetch)
 
+  def test_getitem_and_len(self):
+    records = [b"", b"small", b"a" * 100000, b"b" * 200000]
+    for opts in (
+        "group_size:1,uncompressed",
+        "group_size:1,zstd:3",
+        "group_size:1,uncompressed,transpose:true",
+        "group_size:2,zstd:3",
+    ):
+      with self.subTest(options=opts):
+        writer = ArrayRecordWriter(self.test_file, opts)
+        for rec in records:
+          writer.write(rec)
+        writer.close()
+        reader = ArrayRecordReader(
+            self.test_file,
+            "readahead_buffer_size:0,max_parallelism:0",
+            file_reader_buffer_size=4096,
+        )
+        self.assertLen(reader, len(records))
+        expected_group_size = 2 if "group_size:2" in opts else 1
+        self.assertEqual(reader.record_group_size(), expected_group_size)
+        for i in (2, 0, 3, 1):
+          self.assertEqual(reader[i], records[i])
+          self.assertEqual(reader.read([i]), [records[i]])
+        self.assertEqual(reader.read([]), [])
+        dup_indices = [3, 0, 2, 1, 3, 0]
+        self.assertEqual(
+            reader.read(dup_indices), [records[i] for i in dup_indices]
+        )
+        with self.assertRaises(IndexError):
+          _ = reader[-1]
+        with self.assertRaises(IndexError):
+          _ = reader[len(records)]
+        reader.close()
+
+  def test_read_indices_on_closed_and_failed_reader_raises_runtime_error(self):
+    writer = ArrayRecordWriter(self.test_file, "group_size:1,uncompressed")
+    writer.write(b"abc")
+    writer.write(b"def")
+    writer.close()
+
+    # Closed reader must raise RuntimeError (never silently return [b""]).
+    reader = ArrayRecordReader(self.test_file)
+    reader.close()
+    for call in (
+        lambda: reader.read([]),
+        lambda: reader.read([0]),
+        lambda: reader.read([0, 1]),
+        lambda: reader[0],
+        lambda: reader.read(0, 1),
+        reader.read_all,
+    ):
+      with self.assertRaises(RuntimeError):
+        call()
+
+    # Failed reader (nonexistent file) must also raise RuntimeError.
+    missing_reader = ArrayRecordReader(self.test_file + ".does_not_exist")
+    self.assertFalse(missing_reader.ok())
+    for call in (
+        lambda: missing_reader.read([]),
+        lambda: missing_reader.read([0]),
+        lambda: missing_reader.read([0, 1]),
+        lambda: missing_reader[0],
+        missing_reader.read_all,
+    ):
+      with self.assertRaises(RuntimeError):
+        call()
+
+    # Valid empty file (0 records) handles empty indices and out-of-range reads.
+    empty_path = self.test_file + ".empty"
+    empty_writer = ArrayRecordWriter(empty_path, "group_size:1,uncompressed")
+    empty_writer.close()
+    empty_reader = ArrayRecordReader(empty_path)
+    self.assertTrue(empty_reader.ok())
+    self.assertEmpty(empty_reader)
+    self.assertEqual(empty_reader.read([]), [])
+    with self.assertRaises(IndexError):
+      _ = empty_reader[0]
+    with self.assertRaises(RuntimeError):
+      _ = empty_reader.read([0])
+    empty_reader.close()
+
+  def test_truncated_file_raises_runtime_error_not_index_error(self):
+    writer = ArrayRecordWriter(self.test_file, "group_size:1,uncompressed")
+    writer.write(b"x" * 80000)
+    writer.close()
+
+    reader = ArrayRecordReader(
+        self.test_file, "readahead_buffer_size:0,max_parallelism:0"
+    )
+    os.truncate(self.test_file, 128)
+    with self.assertRaisesRegex(RuntimeError, "Truncated"):
+      _ = reader[0]
+    with self.assertRaisesRegex(RuntimeError, "Truncated"):
+      _ = reader.read([0])
+    reader.close()
+
+  def test_verify_checksum_option(self):
+    marker = b"PY_VERIFY_CHECKSUM_MARKER_"
+    records = [marker + b"0_" + b"a" * 70000, marker + b"1_tail"]
+    for writer_opts in (
+        "group_size:1,uncompressed",
+        "group_size:2,uncompressed",
+    ):
+      with self.subTest(writer_opts=writer_opts):
+        writer = ArrayRecordWriter(self.test_file, writer_opts)
+        for rec in records:
+          writer.write(rec)
+        writer.close()
+
+        with open(self.test_file, "rb") as f:
+          data = bytearray(f.read())
+        idx = data.find(marker + b"0_")
+        self.assertGreaterEqual(idx, 0)
+        data[idx] ^= 0x01
+        with open(self.test_file, "wb") as f:
+          f.write(data)
+        expected_first = bytearray(records[0])
+        expected_first[0] ^= 0x01
+        expected = [bytes(expected_first), records[1]]
+
+        # Default verify_checksum:true rejects corrupted payload.
+        checked_reader = ArrayRecordReader(
+            self.test_file, "readahead_buffer_size:0,max_parallelism:0"
+        )
+        with self.assertRaises(RuntimeError):
+          _ = checked_reader[0]
+        with self.assertRaises(RuntimeError):
+          _ = checked_reader.read([0, 1])
+        with self.assertRaises(RuntimeError):
+          _ = checked_reader.read_all()
+        checked_reader.close()
+
+        # verify_checksum:false skips payload data hash across all methods.
+        unchecked_reader = ArrayRecordReader(
+            self.test_file,
+            "readahead_buffer_size:0,max_parallelism:0,verify_checksum:false",
+        )
+        self.assertEqual(unchecked_reader[0], expected[0])
+        self.assertEqual(unchecked_reader.read([0, 1]), expected)
+        self.assertEqual(unchecked_reader.read(0, 2), expected)
+        self.assertEqual(unchecked_reader.read_all(), expected)
+        self.assertEqual(unchecked_reader.read(), expected[0])
+        unchecked_reader.close()
+
+  def test_concurrent_getitem_and_close_does_not_deadlock(self):
+    # Regression test: closing a reader from one thread while worker threads are
+    # concurrently reading via `__getitem__`, `read(indices)`, and metadata
+    # accessors must not deadlock or race on `riegeli::Object` state.
+    records = [b"x" * 131072 for _ in range(8)]
+    writer = ArrayRecordWriter(self.test_file, "group_size:1,zstd:3")
+    for rec in records:
+      writer.write(rec)
+    writer.close()
+
+    for _ in range(10):
+      reader = ArrayRecordReader(
+          self.test_file, "readahead_buffer_size:0,max_parallelism:0"
+      )
+      stop = threading.Event()
+      started = threading.Barrier(9)
+
+      def worker(r=reader, s=stop, b=started):
+        b.wait()
+        i = 0
+        while not s.is_set():
+          try:
+            _ = r.num_records()
+            _ = r.ok()
+            _ = r[i % len(records)]
+            _ = r.read([i % len(records), (i + 1) % len(records)])
+          except RuntimeError:
+            break
+          i += 1
+
+      threads = [threading.Thread(target=worker) for _ in range(8)]
+      for t in threads:
+        t.start()
+      started.wait()
+      reader.close()
+      reader.close()  # Idempotent close.
+      stop.set()
+      for t in threads:
+        t.join(timeout=10)
+        self.assertFalse(t.is_alive(), "Worker thread deadlocked on close()")
+
   def test_read_range(self):
     writer = ArrayRecordWriter(self.test_file)
     test_strs = [b"abc", b"def", b"ghi", b"kkk", b"..."]
@@ -990,6 +1176,7 @@ class ArrayRecordModuleTest(absltest.TestCase):
           lambda: open_reader.seek(0),
           open_reader.read,
           lambda: open_reader.read([1]),
+          lambda: open_reader[1],
           lambda: open_reader.read(0, 2),
           open_reader.read_all,
       )
@@ -1010,6 +1197,79 @@ class ArrayRecordModuleTest(absltest.TestCase):
     open_reader.close()
     self.assertTrue(os.WIFEXITED(status), msg=f"status={status}")
     self.assertEqual(os.WEXITSTATUS(status), 0)
+
+  def test_gcs_group_size_1_single_range_request_larger_than_buffer(self):
+    writer = ArrayRecordWriter(self.test_file, "group_size:1,uncompressed")
+    records = [
+        b"small-0-" + (b"a" * 4096),
+        b"large-1-" + (b"b" * 200000),
+        b"small-2-" + (b"c" * 4096),
+        b"large-3-" + (b"d" * 260000),
+    ]
+    for r in records:
+      writer.write(r)
+    writer.close()
+    with open(self.test_file, "rb") as f:
+      payload = f.read()
+
+    mock_gcs = _MockGcsServer(payload)
+    old_endpoint = os.environ.get("CLOUD_STORAGE_EMULATOR_ENDPOINT")
+    os.environ["CLOUD_STORAGE_EMULATOR_ENDPOINT"] = (
+        f"http://127.0.0.1:{mock_gcs.port}"
+    )
+    try:
+      reader = ArrayRecordReader(
+          "gs://test-bucket/shard-00000-of-00001",
+          "readahead_buffer_size:0,max_parallelism:0",
+          file_reader_buffer_size=32768,
+      )
+      try:
+        # Reading a >200 KiB record with a 32 KiB buffer issues exactly 1
+        # bounded HTTP Range GET for the full chunk (not 32 KiB pulls).
+        for fetch in (
+            lambda idx: reader[idx],
+            lambda idx: reader.read([idx])[0],
+        ):
+          for idx, min_len in ((1, 200000), (3, 260000), (0, 4096), (2, 4096)):
+            mock_gcs.requests.clear()
+            aborted_before = mock_gcs.aborted_streams
+            self.assertEqual(fetch(idx), records[idx])
+            self.assertLen(mock_gcs.requests, 1)
+            self.assertEqual(mock_gcs.aborted_streams, aborted_before)
+            range_hdr = mock_gcs.requests[0]["range"]
+            self.assertIsNotNone(range_hdr)
+            m = re.fullmatch(r"bytes=(\d+)-(\d+)", range_hdr)
+            self.assertIsNotNone(m, msg=f"range={range_hdr}")
+            req_len = int(m.group(2)) - int(m.group(1)) + 1
+            self.assertGreaterEqual(req_len, min_len)
+            self.assertLess(req_len, min_len + 4096)
+      finally:
+        reader.close()
+    finally:
+      if old_endpoint is None:
+        os.environ.pop("CLOUD_STORAGE_EMULATOR_ENDPOINT", None)
+      else:
+        os.environ["CLOUD_STORAGE_EMULATOR_ENDPOINT"] = old_endpoint
+      mock_gcs.close()
+
+  def test_gcs_grpc_group_size_1_single_read_larger_than_buffer(self):
+    self._use_grpc()
+    reader = ArrayRecordReader(
+        "gs://test-bucket/grpc-direct-read",
+        "readahead_buffer_size:0,max_parallelism:0",
+        file_reader_buffer_size=32768,
+    )
+    try:
+      for fetch in (lambda idx: reader[idx], lambda idx: reader.read([idx])[0]):
+        reads_before = len(self._read_reads())
+        self.assertEqual(fetch(17), self.grpc_records[17])
+        reads = self._read_reads()[reads_before:]
+        self.assertLen(reads, 1)
+        _, read_limit = reads[0]
+        self.assertGreaterEqual(read_limit, len(self.grpc_records[17]))
+        self.assertLess(read_limit, len(self.grpc_records[17]) + 4096)
+    finally:
+      reader.close()
 
 
 if __name__ == "__main__":
